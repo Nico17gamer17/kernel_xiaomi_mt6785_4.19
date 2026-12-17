@@ -131,3 +131,7 @@ all.config
 
 # Kdevelop4
 *.kdev4
+
+# Out-of-tree build directory (make O=out) and CI-time KernelSU-Next symlink
+/out/
+/drivers/kernelsu
