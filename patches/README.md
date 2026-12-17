@@ -20,16 +20,27 @@ compila `Image.gz-dtb` + módulos.
 | 0014 | Config: F2FS con compresión, Btrfs, NTFS, ISO9660, UDF, crypto ARMv8 CE (GHASH/CRC32), BBR por defecto |
 | 0015 | `md_patcher` de [pox-imei-fixer](https://github.com/POX-project/pox-imei-fixer) como módulo (`CONFIG_POX_MD_PATCHER=m`) |
 
-## pox-imei-fixer
+## Reparación de IMEI (pox-imei-fixer y mtk_imei)
 
 Cada build genera `md_patcher-<uname -r>.ko` compilado contra ese mismo
 kernel (vermagic y CRCs de `MODVERSIONS` exactos). Está en el artefacto
 `md_patcher-<versión>` y dentro del zip, en la carpeta
 `pox-imei-fixer/` (AnyKernel3 no la flashea).
 
-Para usarlo, copia el `.ko` a `data/begonia/` de pox-imei-fixer antes de
-generar el paquete (`./mtk_imei.sh`). Su `pick_module.sh` lo elige por
-coincidencia exacta con `uname -r`.
+El mismo `.ko` sirve para las dos herramientas; es un módulo, así que
+hay que usar el compilado contra este kernel exacto (vermagic y CRCs de
+`MODVERSIONS`), no uno prebuilt de otra versión.
+
+- **[pox-imei-fixer](https://github.com/POX-project/pox-imei-fixer)**:
+  copia el `.ko` a `data/begonia/` y genera el paquete (`./mtk_imei.sh`).
+  Su `pick_module.sh` lo elige por coincidencia exacta con `uname -r`.
+- **[timjosten/mtk_imei](https://github.com/timjosten/mtk_imei)** (el
+  original): copia el `.ko` a `data/begonia/` como
+  `md_patcher-<versión>.ko` y pon esa misma `<versión>` (el `uname -r`,
+  p. ej. `4.19.325-cip137-st21-PoWeR+`) en el campo `kernel` de
+  `config.txt`, con `patch_cert` en 1. El tool lo mete en el zip como
+  `vendor/lib/modules/md_patcher.ko` y lo carga por su `md_patcher.rc`.
+  Los `.ko` que trae para begonia son de 4.14, no cargan en este kernel.
 
 Úsalo solo para restaurar el IMEI original de tu propio teléfono (el de
 la etiqueta o la caja) y guarda el backup de particiones de módem que
