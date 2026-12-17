@@ -32,6 +32,34 @@ compila `Image.gz-dtb` + módulos.
 | 0019 | GPU: expone el uso de memoria en `/proc/mali/gpu_memory` (total + por proceso en páginas/KB/MB). El nodo `gpu_memory` de Mali vivía bajo `CONFIG_DEBUG_FS` (desactivado); este va bajo `CONFIG_PROC_FS`. No toca el `memory_usage` existente |
 | **0020** ⚠️ | **Carga 18 W forzada** (POX `be3cc8ea2`+`4b0ee2aa3`): `CONFIG_MTK_CHARGER_UNLIMITED=y` (libera límites de corriente y **apaga el safety timer**) + quita los fallbacks de 500 mA en dual-switch/switch charging (deja intactos META/ATM). Experimental |
 | **0021** | **Hardening** (POX `db8f3c28a`): `CAP_SYS_ADMIN` en thermal `tp_pid`/`tp_test`, OTG test USB (+`compat_ioctl`, modo 0660), `tee_procfs` (arregla overflow de 1 byte + check de permiso) y los sysfs/ioctls de calibración de la batería. Solo rechaza escrituras no-root a interfaces de prueba |
+| **0022** ⚠️ | **Capa `gaming_mode` de POX** (los nodos `/proc/perfmgr/*`): porta `gaming_mode.c` (4117 líneas) + el motor de color de POX a `ddp_color.c` + una capa de compatibilidad `gaming_mode_compat.c`. Crea ~30 nodos; **unos funcionan de verdad, otros solo guardan el valor** (ver tabla abajo) |
+
+## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
+
+POX reparte los helpers de estos nodos por sus propios drivers de
+fpsgo/GED/display/touch/audio/carga; en 4.19 muchos no existen o tienen
+otra API. Para que la capa enlace y los nodos existan, los que no se
+pueden cablear con seguridad quedan como **almacén** (el nodo guarda y
+devuelve el valor, pero no mueve hardware). Honestidad ante todo:
+
+**🟢 Funcionales (cambian el hardware):**
+- `color_mode`, `color_custom`, `true_tone`, `hbm_mode` (vía el motor de
+  color portado a `ddp_color.c`: saturación/contraste/brillo reales)
+- `kprofiles_mode` / Kprofiles (ya venía de 0001-0003)
+- `sched_bore` y los `sched_burst_*` (vía 0009)
+- la pista "perf-first" de EARA (`eara_pass_perf_first_hint`, PPM real)
+- `set_capacity_margin` (umbral EAS real del scheduler)
+- `fast_charge` refleja que 0020 ya fuerza 18 W
+
+**🟡 Solo almacén (nodo presente, no mueve hardware en 4.19):**
+`charge_watt`, `pd_min_watt`, `pd_max_watt`, `battery_bypass`,
+`battery_limit`, `touch_game_mode`, `touch_sensitivity`, `dt2w`,
+`headphone_gain`, `mic_gain`, `active_mic`, `vibrator_strength`,
+`wakelock_blocker`, `dynamic_fsync`, `torch_brightness`, `opp_*_guard`,
+los `fbt_*` de rescate de fpsgo y el gaming-boost de GED. Requieren
+re-portar los drivers de POX (fpsgo/GED/touch/audio/LED), que difieren en
+4.19. El tope de OPP por `CPUFREQ_ADJUST` se neutralizó (ese mecanismo de
+cpufreq se quitó del core backporteado de este árbol).
 
 ## ⚠️ Rama experimental: carga 18 W (parche 0020)
 
