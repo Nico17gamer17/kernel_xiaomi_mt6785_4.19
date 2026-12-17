@@ -1,4 +1,4 @@
-From 7edee13d01b7e4a82642426c839478918d481dc3 Mon Sep 17 00:00:00 2001
+From 5869d51fed123d2d6422f074f7ad0af7bd769618 Mon Sep 17 00:00:00 2001
 From: NikO <niko@localhost>
 Date: Thu, 17 Dec 2026 10:47:06 -0500
 Subject: [PATCH] fs, mm: Add path_umount() and probe_kernel_write() for
@@ -13,9 +13,9 @@ KernelSU-Next (legacy) fails to link on this tree:
 ---
  fs/internal.h           |  1 +
  fs/namespace.c          | 38 ++++++++++++++++++++++++++++++++++++++
- include/linux/uaccess.h |  1 +
+ include/linux/uaccess.h |  9 +++++++++
  mm/maccess.c            | 11 +++++++++++
- 4 files changed, 51 insertions(+)
+ 4 files changed, 59 insertions(+)
 
 diff --git a/fs/internal.h b/fs/internal.h
 index 2e7362837..b7aec9eb0 100644
@@ -79,13 +79,22 @@ index cac1491c5..4a249d53f 100644
   * Now umount can handle mount points as well as block devices.
   * This is important for filesystems which use unnamed block devices.
 diff --git a/include/linux/uaccess.h b/include/linux/uaccess.h
-index 2b5efcc1c..ec499000b 100644
+index 2b5efcc1c..51dc57706 100644
 --- a/include/linux/uaccess.h
 +++ b/include/linux/uaccess.h
-@@ -304,6 +304,7 @@ bool copy_from_kernel_nofault_allowed(const void *unsafe_src, size_t size);
+@@ -303,7 +303,16 @@ copy_struct_from_user(void *dst, size_t ksize, const void __user *src,
+ bool copy_from_kernel_nofault_allowed(const void *unsafe_src, size_t size);
  
  long copy_from_kernel_nofault(void *dst, const void *src, size_t size);
++/*
++ * KernelSU (and similar out-of-tree code) #defines copy_to_kernel_nofault
++ * to probe_kernel_write on < 5.8 before including this header; skip the
++ * declaration then so it does not turn into a bogus probe_kernel_write one.
++ */
++#ifndef copy_to_kernel_nofault
  long notrace copy_to_kernel_nofault(void *dst, const void *src, size_t size);
++#endif
++/* Pre-5.8 name, kept for out-of-tree code (see mm/maccess.c) */
 +long probe_kernel_write(void *dst, const void *src, size_t size);
  
  long copy_from_user_nofault(void *dst, const void __user *src, size_t size);
