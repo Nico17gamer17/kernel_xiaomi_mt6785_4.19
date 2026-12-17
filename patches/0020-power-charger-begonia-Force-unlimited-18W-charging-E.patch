@@ -1,0 +1,105 @@
+From e19f00f82cc3332ae6b6b5c041bece96cf8ae9a2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 21:40:43 +0000
+Subject: [PATCH 20/21] power: charger: begonia: Force unlimited (18W) charging
+ [EXPERIMENTAL]
+
+Port the POX charging behaviour (commits be3cc8ea2, 4b0ee2aa3):
+
+- Enable CONFIG_MTK_CHARGER_UNLIMITED in the begonia fragment. This sets
+  usb_unlimited and, importantly, DISABLES the charging safety timer
+  (both the software timer and the charger IC's hardware safety timer).
+- In the dual-switch and switch charging current selectors, drop the
+  hardcoded 500mA input-current fallbacks and fall back to the full AC
+  charger current instead (force_charging_current <= 450mA path and the
+  Type-C "inquire rp error" path). META_BOOT and ATM test-mode 500mA
+  clamps are left intact.
+
+WARNING: this removes the vendor charging current caps and disables the
+safety timer. It makes the phone always fast-charge (18W) but bypasses a
+protection against charging a faulty cell indefinitely. Experimental;
+use only on your own device.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config            |  4 ++++
+ .../mediatek/charger/mtk_dual_switch_charging.c     | 13 +++++++------
+ .../supply/mediatek/charger/mtk_switch_charging.c   | 11 ++++++++---
+ 3 files changed, 19 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index c3f9ddefa..0ea62d64f 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -149,3 +149,7 @@ CONFIG_DEFAULT_BBR=y
+ 
+ # pox-imei-fixer: build md_patcher.ko for this kernel
+ CONFIG_POX_MD_PATCHER=m
++
++# POX experimental: force unlimited (18W) charging.
++# Releases current restrictions and disables the charging safety timer.
++CONFIG_MTK_CHARGER_UNLIMITED=y
+diff --git a/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c b/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c
+index ab54c8393..367afbd1b 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c
++++ b/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c
+@@ -196,10 +196,8 @@ dual_swchg_select_charging_current_limit(struct charger_manager *info)
+ 	if (pdata->force_charging_current > 0) {
+ 
+ 		pdata->charging_current_limit = pdata->force_charging_current;
+-		if (pdata->force_charging_current <= 450000)
+-			pdata->input_current_limit = 500000;
+-		else
+-			pdata->input_current_limit =
++		/* POX experimental: no 500mA clamp, always allow full AC input */
++		pdata->input_current_limit =
+ 					info->data.ac_charger_input_current;
+ 
+ 		goto done;
+@@ -269,8 +267,11 @@ dual_swchg_select_charging_current_limit(struct charger_manager *info)
+ 			pdata->charging_current_limit = 2000000;
+ 		} else {
+ 			chr_err("type-C: inquire rp error\n");
+-			pdata->input_current_limit = 500000;
+-			pdata->charging_current_limit = 500000;
++			/* POX experimental: fall back to full AC, not 500mA */
++			pdata->input_current_limit =
++				info->data.ac_charger_input_current;
++			pdata->charging_current_limit =
++				info->data.ac_charger_current;
+ 		}
+ 
+ 		chr_err("type-C:%d current:%d\n",
+diff --git a/drivers/power/supply/mediatek/charger/mtk_switch_charging.c b/drivers/power/supply/mediatek/charger/mtk_switch_charging.c
+index 17c045134..8fe9edd12 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_switch_charging.c
++++ b/drivers/power/supply/mediatek/charger/mtk_switch_charging.c
+@@ -127,7 +127,9 @@ static void swchg_select_charging_current_limit(struct charger_manager *info)
+ 
+ 		pdata->charging_current_limit = pdata->force_charging_current;
+ 		if (pdata->force_charging_current <= 450000) {
+-			pdata->input_current_limit = 500000;
++			/* POX experimental: full AC input, no 500mA clamp */
++			pdata->input_current_limit =
++					info->data.ac_charger_input_current;
+ 		} else {
+ 			pdata->input_current_limit =
+ 					info->data.ac_charger_input_current;
+@@ -179,8 +181,11 @@ static void swchg_select_charging_current_limit(struct charger_manager *info)
+ 			pdata->charging_current_limit = 2000000;
+ 		} else {
+ 			chr_err("type-C: inquire rp error\n");
+-			pdata->input_current_limit = 500000;
+-			pdata->charging_current_limit = 500000;
++			/* POX experimental: fall back to full AC, not 500mA */
++			pdata->input_current_limit =
++				info->data.ac_charger_input_current;
++			pdata->charging_current_limit =
++				info->data.ac_charger_current;
+ 		}
+ 
+ 		chr_err("type-C:%d current:%d\n",
+-- 
+2.43.0
+

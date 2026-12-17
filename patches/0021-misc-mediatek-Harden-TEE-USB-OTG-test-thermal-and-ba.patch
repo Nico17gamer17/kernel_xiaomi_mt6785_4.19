@@ -1,0 +1,318 @@
+From d4c562683ffeb642689d696caa82936ec4b2ea1f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 21:40:43 +0000
+Subject: [PATCH 21/21] misc: mediatek: Harden TEE, USB OTG test, thermal and
+ battery interfaces
+
+Port the POX security hardening (commit db8f3c28a) to the 4.19 tree:
+
+- thermal/mtk_change_policy: require CAP_SYS_ADMIN on tp_pid/tp_test
+  writes, return -EINVAL on a bad kstrtouint instead of WARN_ON_ONCE,
+  and drop the proc modes from 0664 to 0644.
+- usb20 (mt6768) OTG test: guard musb_otg_test_write and the ioctl with
+  CAP_SYS_ADMIN, wire up compat_ioctl, and drop the misc device mode
+  from 0666 to 0660.
+- tee/tkcore tee_procfs: teed_version_write gains a CAP_SYS_ADMIN check,
+  a zero-length guard, a corrected bound (>= TEED_VERSION_SIZE) and
+  null-termination that no longer writes one byte past the buffer, and a
+  proper copy_from_user error check.
+- battery/mtk_battery: require CAP_SYS_ADMIN on the FG daemon sysfs store
+  handlers and on the adc_cali ioctls (and their compat entry).
+
+These only reject non-privileged writes to test/calibration interfaces;
+normal operation is unaffected. The apusys hardening from the same POX
+commit is not ported because APUSYS midware is not built on begonia
+(CONFIG_MTK_APUSYS_SUPPORT is not set).
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../thermal/common/mtk_change_policy.c        | 13 +++++--
+ .../misc/mediatek/usb20/mt6768/usb20_otg_if.c | 12 +++++-
+ .../supply/mediatek/battery/mtk_battery.c     | 37 +++++++++++++++++++
+ drivers/tee/tkcore/core/tee_procfs.c          | 17 ++++++---
+ 4 files changed, 70 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/misc/mediatek/thermal/common/mtk_change_policy.c b/drivers/misc/mediatek/thermal/common/mtk_change_policy.c
+index b18e6cef7..89bd6eb4a 100644
+--- a/drivers/misc/mediatek/thermal/common/mtk_change_policy.c
++++ b/drivers/misc/mediatek/thermal/common/mtk_change_policy.c
+@@ -24,6 +24,7 @@
+ #include <linux/signal.h>
+ #include <linux/sched.h>
+ #include <linux/uidgid.h>
++#include <linux/capability.h>
+ 
+ #define MAX_LEN	256
+ 
+@@ -49,6 +50,9 @@ static ssize_t _mtk_tp_pid_write
+ 	int ret = 0;
+ 	char tmp[MAX_LEN] = { 0 };
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	len = (len < (MAX_LEN - 1)) ? len : (MAX_LEN - 1);
+ 	/* write data to the buffer */
+ 	if (copy_from_user(tmp, buf, len))
+@@ -56,7 +60,7 @@ static ssize_t _mtk_tp_pid_write
+ 
+ 	ret = kstrtouint(tmp, 10, &tm_input_pid);
+ 	if (ret)
+-		WARN_ON_ONCE(1);
++		return -EINVAL;
+ 
+ 	mtk_thermal_policy_dprintk("%s %s = %d\n", __func__, tmp,
+ 			tm_input_pid);
+@@ -149,6 +153,9 @@ static ssize_t _mtk_tp_test_write
+ 	char tmp[128] = { 0 };
+ 	int idx, onoff;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	mtk_thermal_policy_dprintk("%s 1\n", __func__);
+ 
+ 	len = (len < (128 - 1)) ? len : (128 - 1);
+@@ -219,7 +226,7 @@ static int __init mtk_thermal_policy_init(void)
+ 	}
+ 
+ 	entry =
+-		proc_create("tp_pid", 0664,
++		proc_create("tp_pid", 0644,
+ 				dir_entry,
+ 				&_tp_pid_fops);
+ 	if (!entry)
+@@ -230,7 +237,7 @@ static int __init mtk_thermal_policy_init(void)
+ 
+ 
+ 	entry =
+-		proc_create("tp_test", 0664,
++		proc_create("tp_test", 0644,
+ 				dir_entry,
+ 				&_tp_test_fops);
+ 	if (!entry)
+diff --git a/drivers/misc/mediatek/usb20/mt6768/usb20_otg_if.c b/drivers/misc/mediatek/usb20/mt6768/usb20_otg_if.c
+index c95322f54..664bdd06e 100644
+--- a/drivers/misc/mediatek/usb20/mt6768/usb20_otg_if.c
++++ b/drivers/misc/mediatek/usb20/mt6768/usb20_otg_if.c
+@@ -14,6 +14,7 @@
+ #include <linux/io.h>
+ #include <linux/miscdevice.h>
+ #include <linux/uaccess.h>
++#include <linux/capability.h>
+ #include <linux/completion.h>
+ #include <mach/eint.h>
+ #include <linux/gpio.h>
+@@ -1296,6 +1297,9 @@ ssize_t musb_otg_test_write(struct file *filp,
+ 	int ret = 0;
+ 	unsigned char value;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	if (get_user(value, (unsigned char *)buf))
+ 		ret = -EFAULT;
+ 	else {
+@@ -1320,6 +1324,9 @@ static long musb_otg_test_ioctl
+ {
+ 	int ret = 0;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	DBG(0, "%s :cmd=0x%x\n", __func__, cmd);
+ 	ret = musb_otg_exec_cmd(cmd);
+ 	return (long)ret;
+@@ -1333,6 +1340,9 @@ static const struct file_operations musb_otg_test_fops = {
+ 	.read = musb_otg_test_read,
+ 	.write = musb_otg_test_write,
+ 	.unlocked_ioctl = musb_otg_test_ioctl,
++#if IS_ENABLED(CONFIG_COMPAT)
++	.compat_ioctl = musb_otg_test_ioctl,
++#endif
+ };
+ 
+ static struct miscdevice musb_otg_test_dev = {
+@@ -1340,7 +1350,7 @@ static struct miscdevice musb_otg_test_dev = {
+ 	/* .minor = 254, */
+ 	.name = TEST_DRIVER_NAME,
+ 	.fops = &musb_otg_test_fops,
+-	.mode = 0666,
++	.mode = 0660,
+ };
+ 
+ 
+diff --git a/drivers/power/supply/mediatek/battery/mtk_battery.c b/drivers/power/supply/mediatek/battery/mtk_battery.c
+index 1905337f2..43e04e8ab 100644
+--- a/drivers/power/supply/mediatek/battery/mtk_battery.c
++++ b/drivers/power/supply/mediatek/battery/mtk_battery.c
+@@ -33,6 +33,7 @@
+  *
+  ****************************************************************************/
+ #include <linux/init.h>		/* For init/exit macros */
++#include <linux/capability.h>
+ #include <linux/module.h>	/* For MODULE_ marcros  */
+ #include <linux/wait.h>		/* For wait queue*/
+ #include <linux/sched.h>	/* For wait queue*/
+@@ -3173,6 +3174,9 @@ static ssize_t store_FG_daemon_disable(
+ 	struct device *dev, struct device_attribute *attr,
+ 					const char *buf, size_t size)
+ {
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("[disable FG daemon]\n");
+ 	disable_fg();
+ 	if (gm.disableGM30 == true)
+@@ -3200,6 +3204,9 @@ static ssize_t store_FG_meter_resistance(
+ 	unsigned long val = 0;
+ 	int ret;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("[%s]\n", __func__);
+ 
+ 	if (buf != NULL && size != 0) {
+@@ -3242,6 +3249,9 @@ static ssize_t store_FG_nafg_disable(
+ 	unsigned long val = 0;
+ 	int ret;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("[%s]\n", __func__);
+ 
+ 	if (buf != NULL && size != 0) {
+@@ -3291,6 +3301,9 @@ static ssize_t store_FG_ntc_disable_nafg(
+ 	unsigned long val = 0;
+ 	int ret;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("[%s]\n",  __func__);
+ 
+ 	if (buf != NULL && size != 0) {
+@@ -3347,6 +3360,9 @@ static ssize_t store_uisoc_update_type(
+ 	unsigned long val = 0;
+ 	int ret;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("[%s]\n", __func__);
+ 
+ 	if (buf != NULL && size != 0) {
+@@ -3405,6 +3421,9 @@ static ssize_t store_FG_daemon_log_level(
+ 	unsigned long val = 0;
+ 	int ret;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("[FG_daemon_log_level]\n");
+ 
+ 	if (buf != NULL && size != 0) {
+@@ -3459,6 +3478,9 @@ static ssize_t store_shutdown_cond_enable(
+ 	unsigned long val = 0;
+ 	int ret;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("[%s]\n", __func__);
+ 	if (buf != NULL && size != 0) {
+ 		bm_err("[%s] buf is %s\n",
+@@ -3502,6 +3524,9 @@ static ssize_t store_reset_battery_cycle(
+ 	unsigned long val = 0;
+ 	int ret;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("[%s]\n", __func__);
+ 	if (buf != NULL && size != 0) {
+ 		bm_err("[%s] buf is %s\n",
+@@ -3548,6 +3573,9 @@ static ssize_t store_reset_aging_factor(
+ 	unsigned long val = 0;
+ 	int ret;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("[%s]\n", __func__);
+ 	if (buf != NULL && size != 0) {
+ 		bm_err("[%s] buf is %s\n",
+@@ -3596,6 +3624,9 @@ static ssize_t store_BAT_EC(
+ 	int ret1 = 0, ret2 = 0;
+ 	char cmd_buf[4], param_buf[16];
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_err("%s\n", __func__);
+ 	cmd_buf[3] = '\0';
+ 	param_buf[15] = '\0';
+@@ -3793,6 +3824,9 @@ struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+ 	int adc_out_datas[2] = { 1, 1 };
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_debug("%s 32bit IOCTL, cmd=0x%08x\n",
+ 		__func__, cmd);
+ 	if (!filp->f_op || !filp->f_op->unlocked_ioctl) {
+@@ -3844,6 +3878,9 @@ static long adc_cali_ioctl(
+ 	int temp_car_tune;
+ 	int isdisNAFG = 0;
+ 
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
+ 	bm_debug("%s enter\n", __func__);
+ 	mutex_lock(&gm.fg_mutex);
+ 	user_data_addr = (int *)arg;
+diff --git a/drivers/tee/tkcore/core/tee_procfs.c b/drivers/tee/tkcore/core/tee_procfs.c
+index 81905f733..76be9bdff 100644
+--- a/drivers/tee/tkcore/core/tee_procfs.c
++++ b/drivers/tee/tkcore/core/tee_procfs.c
+@@ -6,6 +6,7 @@
+ #include <linux/kernel.h>
+ #include <linux/device.h>
+ #include <linux/uaccess.h>
++#include <linux/capability.h>
+ #include <linux/poll.h>
+ #include <linux/proc_fs.h>
+ #include <linux/interrupt.h>
+@@ -582,14 +583,20 @@ static ssize_t teed_version_write(struct file *filp, const char __user *buf,
+ {
+ 	ssize_t r;
+ 
+-	if (count > TEED_VERSION_SIZE)
+-		return -ENOMEM;
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	if (count == 0)
++		return 0;
++
++	if (count >= TEED_VERSION_SIZE)
++		return -EINVAL;
+ 
+ 	r = copy_from_user(teed_version, buf, count);
+-	if (r < 0)
+-		return r;
++	if (r)
++		return -EFAULT;
+ 
+-	teed_version[count + 1] = '\0';
++	teed_version[count] = '\0';
+ 
+ 	return count;
+ }
+-- 
+2.43.0
+
