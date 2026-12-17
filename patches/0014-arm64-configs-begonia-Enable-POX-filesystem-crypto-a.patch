@@ -1,0 +1,57 @@
+From a0f9d58bcfd6257fe407f4a30dd1eaf4461732fa Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 18:46:35 +0000
+Subject: [PATCH 14/15] arm64: configs: begonia: Enable POX filesystem, crypto
+ and network options
+
+Bring the begonia fragment in line with the POX begonia_user_defconfig:
+
+- F2FS transparent compression (LZO/LZ4/ZSTD).
+- Btrfs (with POSIX ACLs), NTFS read/write, ISO9660 (Joliet, zisofs)
+  and UDF for USB-OTG/removable media; EROFS, exFAT and vfat were
+  already enabled.
+- ARMv8 Crypto Extensions for GHASH (AES-GCM) and CRC32.
+- BBR as the default TCP congestion control (it was already built).
+- Drop the Novatek touchscreen debugfs, as POX does.
+
+SCHED_DEBUG stays enabled: unlike 4.14, the 4.19 sched tunables some
+userspace components write live under it.
+---
+ arch/arm64/configs/vendor/begonia.config | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index 9ceb26d72..2ce171170 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -122,3 +122,27 @@ CONFIG_NET_SCH_FQ=y
+ CONFIG_KPROFILES=y
+ CONFIG_KP_DEFAULT_MODE=0
+ CONFIG_AUTO_KPROFILES_FB=y
++
++# POX: filesystems
++CONFIG_F2FS_FS_COMPRESSION=y
++CONFIG_F2FS_FS_LZO=y
++CONFIG_F2FS_FS_LZ4=y
++CONFIG_F2FS_FS_ZSTD=y
++CONFIG_BTRFS_FS=y
++CONFIG_BTRFS_FS_POSIX_ACL=y
++CONFIG_NTFS_FS=y
++CONFIG_NTFS_RW=y
++CONFIG_ISO9660_FS=y
++CONFIG_JOLIET=y
++CONFIG_ZISOFS=y
++CONFIG_UDF_FS=y
++
++# POX: ARMv8 Crypto Extensions
++CONFIG_CRYPTO_GHASH_ARM64_CE=y
++CONFIG_CRYPTO_CRC32_ARM64_CE=y
++
++# POX: network
++CONFIG_DEFAULT_BBR=y
++
++# POX: debloat (vendor touch debugfs)
++# CONFIG_TOUCHSCREEN_NVT_DEBUG_FS is not set
+-- 
+2.43.0
+
