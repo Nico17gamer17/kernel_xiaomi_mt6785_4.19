@@ -2,10 +2,11 @@
 
 > ⚠️ **Esta es la rama `claude/pox-full-experimental`.** Añade sobre la
 > serie estable (0001-0019) todo lo de POX que se dejó fuera por
-> precaución: **carga forzada a 18 W con el safety timer desactivado**
-> (0020) y el hardening de interfaces (0021). Úsala solo en tu propio
-> teléfono y vigila temperatura/batería. Si algo se porta mal, vuelve a
-> la rama `claude/gifted-hamilton-l3joax`.
+> precaución: fixes de corriente de carga (0020), el hardening de
+> interfaces (0021) y la capa `gaming_mode` de POX (0022). El safety timer
+> queda **activo** (0023 revierte el `CONFIG_MTK_CHARGER_UNLIMITED` de
+> 0020). Úsala solo en tu propio teléfono y vigila temperatura/batería. Si
+> algo se porta mal, vuelve a la rama `claude/gifted-hamilton-l3joax`.
 
 El CI (`.github/workflows/build.yml`) aplica todos los `*.patch` de esta
 carpeta con `git am` sobre `lineage-23.2`, añade KernelSU-Next
@@ -30,9 +31,10 @@ compila `Image.gz-dtb` + módulos.
 | 0017 | GPU: sube el techo de la Mali-G76 de begonia (G90T) de 806 a 850 MHz (desbloquea un OPP ya caracterizado, 0.800 V). Lo extiende 0018 |
 | 0018 | GPU: selector de frecuencia estilo Kprofiles en `/proc/gpufreq/gpufreq_level` → `0`=806 MHz, `1`=850 MHz (por defecto), `2`=900 MHz. Abre el segmento hasta el OPP 0 y aplica el tope elegido en `mt_gpufreq_target()`; PTPOD intacto (sigue fijándose al OPP ≤0.800 V) |
 | 0019 | GPU: expone el uso de memoria en `/proc/mali/gpu_memory` (total + por proceso en páginas/KB/MB). El nodo `gpu_memory` de Mali vivía bajo `CONFIG_DEBUG_FS` (desactivado); este va bajo `CONFIG_PROC_FS`. No toca el `memory_usage` existente |
-| **0020** ⚠️ | **Carga 18 W forzada** (POX `be3cc8ea2`+`4b0ee2aa3`): `CONFIG_MTK_CHARGER_UNLIMITED=y` (libera límites de corriente y **apaga el safety timer**) + quita los fallbacks de 500 mA en dual-switch/switch charging (deja intactos META/ATM). Experimental |
+| **0020** ⚠️ | **Corriente de carga** (POX `be3cc8ea2`+`4b0ee2aa3`): quita los fallbacks de 500 mA en dual-switch/switch charging (deja intactos META/ATM). El `CONFIG_MTK_CHARGER_UNLIMITED` que apagaba el safety timer lo **revierte 0023** |
 | **0021** | **Hardening** (POX `db8f3c28a`): `CAP_SYS_ADMIN` en thermal `tp_pid`/`tp_test`, OTG test USB (+`compat_ioctl`, modo 0660), `tee_procfs` (arregla overflow de 1 byte + check de permiso) y los sysfs/ioctls de calibración de la batería. Solo rechaza escrituras no-root a interfaces de prueba |
 | **0022** ⚠️ | **Capa `gaming_mode` de POX** (los nodos `/proc/perfmgr/*`): porta `gaming_mode.c` (4117 líneas) + el motor de color de POX a `ddp_color.c` + una capa de compatibilidad `gaming_mode_compat.c`. Crea ~30 nodos; **unos funcionan de verdad, otros solo guardan el valor** (ver tabla abajo) |
+| **0023** | **Safety timer activo + `battery_bypass` real**: revierte `CONFIG_MTK_CHARGER_UNLIMITED` (los temporizadores de seguridad HW y SW vuelven a estar activos; se mantienen los fixes de corriente de 0020) y hace que `/proc/perfmgr/battery_bypass` use el mismo mecanismo real que `/sys/kernel/battery_protection/bypass_mode` (exporta `mtk_chg_ctl_bypass_set/get`): con `1` retiene la carga de la batería y el equipo corre desde VBUS |
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
@@ -49,10 +51,11 @@ devuelve el valor, pero no mueve hardware). Honestidad ante todo:
 - `sched_bore` y los `sched_burst_*` (vía 0009)
 - la pista "perf-first" de EARA (`eara_pass_perf_first_hint`, PPM real)
 - `set_capacity_margin` (umbral EAS real del scheduler)
-- `fast_charge` refleja que 0020 ya fuerza 18 W
+- `battery_bypass` (0023): retiene la carga de la batería y corre desde
+  VBUS, igual que `/sys/kernel/battery_protection/bypass_mode`
 
 **🟡 Solo almacén (nodo presente, no mueve hardware en 4.19):**
-`charge_watt`, `pd_min_watt`, `pd_max_watt`, `battery_bypass`,
+`charge_watt`, `pd_min_watt`, `pd_max_watt`, `fast_charge`,
 `battery_limit`, `touch_game_mode`, `touch_sensitivity`, `dt2w`,
 `headphone_gain`, `mic_gain`, `active_mic`, `vibrator_strength`,
 `wakelock_blocker`, `dynamic_fsync`, `torch_brightness`, `opp_*_guard`,
@@ -61,15 +64,15 @@ re-portar los drivers de POX (fpsgo/GED/touch/audio/LED), que difieren en
 4.19. El tope de OPP por `CPUFREQ_ADJUST` se neutralizó (ese mecanismo de
 cpufreq se quitó del core backporteado de este árbol).
 
-## ⚠️ Rama experimental: carga 18 W (parche 0020)
+## Carga: safety timer activo (parches 0020 + 0023)
 
-`CONFIG_MTK_CHARGER_UNLIMITED` hace dos cosas: libera los topes de
-corriente de carga **y desactiva el temporizador de seguridad** (el de
-software y el del IC de carga). El teléfono carga siempre a 18 W, pero se
-pierde la protección que corta la carga tras un tiempo máximo ante una
-celda defectuosa. Vigila la temperatura al cargar. Para volver al
-comportamiento de fábrica, usa la rama estable
-`claude/gifted-hamilton-l3joax`.
+0020 quita los fallbacks de 500 mA en el algoritmo de carga (para que un
+Type-C o un "rp error" no capen la corriente de forma innecesaria), pero
+**NO** desactiva el temporizador de seguridad: 0023 revierte
+`CONFIG_MTK_CHARGER_UNLIMITED`, así que tanto el safety timer del IC de
+carga como el de software quedan **activos** (comportamiento de fábrica).
+No se fuerza 18 W de forma permanente; `fast_charge` queda como nodo de
+almacén. Aun así vigila la temperatura al cargar.
 
 ## Lo de POX que NO se portó a esta rama
 

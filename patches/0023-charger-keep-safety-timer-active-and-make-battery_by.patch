@@ -1,0 +1,93 @@
+From 313b78ac38e85ecb4f7a7c2f5f8e3f43ca303349 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 22:35:47 +0000
+Subject: [PATCH] charger: keep safety timer active and make battery_bypass
+ functional
+
+Drop CONFIG_MTK_CHARGER_UNLIMITED so the hardware and SW charging safety
+timers stay enabled (the force-unlimited block in mtk_charger_probe is no
+longer compiled). The input-current fallback fixes from the charging-
+current patch are kept; only the safety-timer/usb_unlimited override is
+removed.
+
+Make /proc/perfmgr/battery_bypass genuinely functional instead of a
+stored-only value: export mtk_chg_ctl_bypass_set/get from the MTK charger
+(same real charging-hold path as /sys/kernel/battery_protection/
+bypass_mode) and route the performance-driver node's get/set through them.
+Enabling it holds the battery FET off so the device runs from VBUS.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config      |  3 ---
+ .../mediatek/performance/gaming_mode_compat.c | 12 +++++++++++-
+ .../supply/mediatek/charger/mtk_charger.c     | 19 +++++++++++++++++++
+ 3 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index 0ea62d64f..51629796f 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -150,6 +150,3 @@ CONFIG_DEFAULT_BBR=y
+ # pox-imei-fixer: build md_patcher.ko for this kernel
+ CONFIG_POX_MD_PATCHER=m
+ 
+-# POX experimental: force unlimited (18W) charging.
+-# Releases current restrictions and disables the charging safety timer.
+-CONFIG_MTK_CHARGER_UNLIMITED=y
+diff --git a/drivers/misc/mediatek/performance/gaming_mode_compat.c b/drivers/misc/mediatek/performance/gaming_mode_compat.c
+index 611907807..768fa5a8a 100644
+--- a/drivers/misc/mediatek/performance/gaming_mode_compat.c
++++ b/drivers/misc/mediatek/performance/gaming_mode_compat.c
+@@ -55,7 +55,17 @@ void pox_fast_charge_set(int enable) { s_fast_charge = !!enable; }
+ 	int pox_##name##_get(void) { return s_##name; }	\
+ 	int pox_##name##_set(int v) { s_##name = v; return 0; }
+ 
+-POX_STORE_RW_VOID(battery_bypass, 0)
++/*
++ * battery_bypass is FUNCTIONAL: it drives the real charging-hold path in
++ * the MTK charger (same mechanism as /sys/kernel/battery_protection/
++ * bypass_mode). Enabling it holds the battery FET off so the device runs
++ * from the adapter (VBUS), reducing heat and wear while gaming plugged in.
++ */
++extern void mtk_chg_ctl_bypass_set(int enable);
++extern int mtk_chg_ctl_bypass_get(void);
++int pox_battery_bypass_get(void) { return mtk_chg_ctl_bypass_get(); }
++void pox_battery_bypass_set(int v) { mtk_chg_ctl_bypass_set(v); }
++
+ POX_STORE_RW_VOID(battery_limit, 100)
+ POX_STORE_RW_INT(touch_game_mode, 0)
+ POX_STORE_RW_INT(touch_sensitivity, 0)
+diff --git a/drivers/power/supply/mediatek/charger/mtk_charger.c b/drivers/power/supply/mediatek/charger/mtk_charger.c
+index 235103f2e..deecee0f2 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_charger.c
++++ b/drivers/power/supply/mediatek/charger/mtk_charger.c
+@@ -3472,6 +3472,25 @@ static void chg_ctl_kick(void)
+ 	}
+ }
+ 
++/*
++ * Shared bypass control, so /proc/perfmgr/battery_bypass (performance
++ * driver) drives the same real charging-hold path as the sysfs node.
++ * Enabling it makes chg_ctl_allow_charging() return false: the battery
++ * FET is held off and the system runs from VBUS.
++ */
++void mtk_chg_ctl_bypass_set(int enable)
++{
++	chg_ctl_bypass = !!enable;
++	chg_ctl_kick();
++}
++EXPORT_SYMBOL(mtk_chg_ctl_bypass_set);
++
++int mtk_chg_ctl_bypass_get(void)
++{
++	return chg_ctl_bypass;
++}
++EXPORT_SYMBOL(mtk_chg_ctl_bypass_get);
++
+ static ssize_t bypass_mode_show(struct kobject *kobj,
+ 				struct kobj_attribute *attr, char *buf)
+ {
+-- 
+2.43.0
+
