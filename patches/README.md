@@ -9,7 +9,7 @@ compila `Image.gz-dtb` + módulos.
 |---|---|
 | 0001-0003 | Kprofiles v6.0.0, rate limits de schedutil por modo, modo auto por framebuffer |
 | 0004 | Carga: fixes de POX + control de carga en `/sys/kernel/battery_protection` (manteniendo límites de fábrica) |
-| 0005-0006 | Compatibilidad KernelSU-Next: `path_umount()`, `probe_kernel_write()` y hooks manuales |
+| 0005-0006 | Compatibilidad KernelSU-Next: `path_umount()`, `probe_kernel_write()` y hooks manuales (reboot, execve, vfs_read, input) |
 | 0007 | WLAN gen4m: los códigos internos de beacon timeout de MediaTek ya no llegan a cfg80211 (POX 6809e1c30) |
 | 0008 | Display: recuperación automática del OVL cuando una capa deja de completarse (POX c80eeecd2) |
 | 0009 | Scheduler: BORE en CFS (POX 29d95a258), ajustable en `/proc/sys/kernel/sched_bore*` / `sched_burst_*` |
@@ -19,6 +19,7 @@ compila `Image.gz-dtb` + módulos.
 | 0013 | `CONFIG_SULTAN_DEBLOAT` (filtro de printk de POX, corregido). Desactivado por defecto |
 | 0014 | Config: F2FS con compresión, Btrfs, NTFS, ISO9660, UDF, crypto ARMv8 CE (GHASH/CRC32), BBR por defecto |
 | 0015 | `md_patcher` de [pox-imei-fixer](https://github.com/POX-project/pox-imei-fixer) como módulo (`CONFIG_POX_MD_PATCHER=m`) |
+| 0016 | KernelSU-Next: hooks su-compat manuales en `faccessat`/`statx`/`execve` (el hook por tabla de syscalls no surte efecto en este kernel, las apps con permiso no veían `/system/bin/su`) |
 
 ## Reparación de IMEI (pox-imei-fixer y mtk_imei)
 
