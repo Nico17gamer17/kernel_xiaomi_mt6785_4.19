@@ -1,0 +1,183 @@
+From c10059442c3c8bb08bdff08b6e018dd0289f3b0c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 21:06:19 +0000
+Subject: [PATCH 18/19] gpu: gpufreq: mt6785: Add kprofiles-style GPU frequency
+ level selector
+
+Replace the fixed 850 MHz ceiling with a runtime selector exposed at
+/proc/gpufreq/gpufreq_level, in the style of Kprofiles:
+
+    0 -> 806 MHz (OPP 15, stock ceiling)
+    1 -> 850 MHz (OPP 12, default)
+    2 -> 900 MHz (OPP 0, top of the characterised OPP table)
+
+begonia's segment ceiling (g_segment_max_opp_idx) is opened all the way
+to OPP 0 so the GED governor and the GPU boost path can reach the full
+table; the effective cap is then applied in mt_gpufreq_target() from
+g_gpu_level_ceil_idx (a lower OPP index means a higher frequency, so the
+ceiling is a floor on the index). The default stays at 850 MHz, matching
+the previous behaviour, so nothing changes until userspace writes the
+node.
+
+All three levels map to existing, characterised freq/voltage pairs
+(900 MHz @ 0.875 V, 850 MHz @ 0.800 V, 806 MHz @ 0.78125 V); no
+synthesised operating points are introduced. PTPOD calibration is
+unaffected because mt_gpufreq_disable_by_ptpod() still pins to the first
+OPP at or below GPU_DVFS_PTPOD_DISABLE_VOLT (0.800 V = the 850 MHz OPP),
+independent of the segment ceiling.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../gpufreq/mt6785/mtk_gpufreq_core.c         | 94 +++++++++++++++++--
+ 1 file changed, 88 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/mediatek/gpufreq/mt6785/mtk_gpufreq_core.c b/drivers/gpu/mediatek/gpufreq/mt6785/mtk_gpufreq_core.c
+index df71c9599..0237ff335 100644
+--- a/drivers/gpu/mediatek/gpufreq/mt6785/mtk_gpufreq_core.c
++++ b/drivers/gpu/mediatek/gpufreq/mt6785/mtk_gpufreq_core.c
+@@ -220,6 +220,21 @@ static unsigned int g_keep_opp_freq_idx;
+ static unsigned int g_fixed_freq;
+ static unsigned int g_fixed_vgpu;
+ static unsigned int g_max_limited_idx;
++
++/*
++ * User-selectable GPU frequency ceiling, exposed via
++ * /proc/gpufreq/gpufreq_level (kprofiles-style):
++ *   0 -> 806 MHz (OPP 15, stock)
++ *   1 -> 850 MHz (OPP 12, default)
++ *   2 -> 900 MHz (OPP 0, top of the characterised table)
++ * A lower OPP index is a higher frequency, so the ceiling is a floor on
++ * the OPP index applied in mt_gpufreq_target(). begonia (G90T) only:
++ * the other segments cap below 850 MHz and never reach this clamp.
++ */
++#define GPU_LEVEL_CEIL_806_IDX	15
++#define GPU_LEVEL_CEIL_850_IDX	12
++#define GPU_LEVEL_CEIL_900_IDX	0
++static unsigned int g_gpu_level_ceil_idx = GPU_LEVEL_CEIL_850_IDX;
+ static unsigned int g_pbm_limited_power;
+ static unsigned int g_thermal_protect_power;
+ static unsigned int g_vgpu_sfchg_rrate;
+@@ -370,6 +385,12 @@ unsigned int mt_gpufreq_target(unsigned int request_idx, bool is_real_idx)
+ 		}
+ 	}
+ 
++	/* OPP freq is limited by the user-selected ceiling (gpufreq_level) */
++	if (target_idx < g_gpu_level_ceil_idx) {
++		target_idx = g_gpu_level_ceil_idx;
++		target_freq = g_opp_table[target_idx].gpufreq_khz;
++	}
++
+ 	/* If /proc/gpufreq/gpufreq_opp_freq fix OPP freq */
+ 	if (g_keep_opp_freq_state) {
+ 		gpufreq_pr_debug(
+@@ -1801,6 +1822,65 @@ static ssize_t mt_gpufreq_fixed_freq_volt_proc_write(
+ 	return (ret < 0) ? ret : count;
+ }
+ 
++/*
++ * PROCFS : GPU frequency ceiling level (kprofiles-style: 0/1/2)
++ */
++static int mt_gpufreq_level_proc_show(struct seq_file *m, void *v)
++{
++	unsigned int level;
++
++	if (g_gpu_level_ceil_idx == GPU_LEVEL_CEIL_806_IDX)
++		level = 0;
++	else if (g_gpu_level_ceil_idx == GPU_LEVEL_CEIL_900_IDX)
++		level = 2;
++	else
++		level = 1;
++
++	seq_printf(m, "level: %u (ceiling %u KHz)\n",
++			level, g_opp_table[g_gpu_level_ceil_idx].gpufreq_khz);
++	seq_puts(m, "0: 806 MHz   1: 850 MHz   2: 900 MHz\n");
++
++	return 0;
++}
++
++static ssize_t mt_gpufreq_level_proc_write(
++		struct file *file, const char __user *buffer,
++		size_t count, loff_t *data)
++{
++	char buf[16];
++	unsigned int len;
++	unsigned int level;
++	unsigned int idx;
++
++	len = (count < (sizeof(buf) - 1)) ? count : (sizeof(buf) - 1);
++	if (copy_from_user(buf, buffer, len))
++		return -EFAULT;
++	buf[len] = '\0';
++
++	if (kstrtouint(buf, 10, &level))
++		return -EINVAL;
++
++	switch (level) {
++	case 0:
++		idx = GPU_LEVEL_CEIL_806_IDX;
++		break;
++	case 1:
++		idx = GPU_LEVEL_CEIL_850_IDX;
++		break;
++	case 2:
++		idx = GPU_LEVEL_CEIL_900_IDX;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	mutex_lock(&mt_gpufreq_lock);
++	g_gpu_level_ceil_idx = idx;
++	mutex_unlock(&mt_gpufreq_lock);
++
++	return count;
++}
++
+ /*
+  * PROCFS : initialization
+  */
+@@ -1812,6 +1892,7 @@ PROC_FOPS_RO(gpufreq_var_dump);
+ PROC_FOPS_RW(gpufreq_fixed_freq_volt);
+ PROC_FOPS_RO(gpufreq_sb_idx);
+ PROC_FOPS_RW(gpufreq_aging_test);
++PROC_FOPS_RW(gpufreq_level);
+ 
+ static int __mt_gpufreq_create_procfs(void)
+ {
+@@ -1832,6 +1913,7 @@ static int __mt_gpufreq_create_procfs(void)
+ 		PROC_ENTRY(gpufreq_fixed_freq_volt),
+ 		PROC_ENTRY(gpufreq_sb_idx),
+ 		PROC_ENTRY(gpufreq_aging_test),
++		PROC_ENTRY(gpufreq_level),
+ 	};
+ 
+ 	dir = proc_mkdir("gpufreq", NULL);
+@@ -3034,18 +3116,18 @@ static void __mt_gpufreq_setup_opp_table(
+ 		g_segment_max_opp_idx = 0;
+ 	else if (g_segment_id == MT6785T_SEGMENT)
+ 		/*
+-		 * begonia (Helio G90T). Stock ceiling is opp 15 = 806 MHz;
+-		 * raise it one notch to opp 12 = 850 MHz. This is an existing,
+-		 * characterised OPP (0.800 V, the point the higher G90 bins
+-		 * already run at), not a synthesised freq/voltage pair.
++		 * begonia (Helio G90T). Open the governor range up to opp 0
++		 * (900 MHz); the actual ceiling is picked at runtime by
++		 * /proc/gpufreq/gpufreq_level (g_gpu_level_ceil_idx), which
++		 * defaults to opp 12 = 850 MHz.
+ 		 */
+-		g_segment_max_opp_idx = 12;
++		g_segment_max_opp_idx = 0;
+ 	else if (g_segment_id == MT6785_SEGMENT)
+ 		g_segment_max_opp_idx = 21;
+ 	else if (g_segment_id == MT6783_SEGMENT)
+ 		g_segment_max_opp_idx = 30;
+ 	else
+-		g_segment_max_opp_idx = 12;
++		g_segment_max_opp_idx = 0;
+ 
+ 	g_segment_min_opp_idx = NUM_OF_OPP_IDX - 1;
+ 
+-- 
+2.43.0
+
