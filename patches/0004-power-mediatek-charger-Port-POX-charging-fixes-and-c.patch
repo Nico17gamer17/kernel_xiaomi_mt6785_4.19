@@ -1,0 +1,482 @@
+From fd3f1ac712ea0208fe0e92002a3cbe9c9fe61136 Mon Sep 17 00:00:00 2001
+From: NikO <niko@localhost>
+Date: Thu, 17 Dec 2026 09:52:33 -0500
+Subject: [PATCH 4/5] power: mediatek: charger: Port POX charging fixes and
+ charge control, keep limits
+
+Port the charging work from the POX begonia kernel (4.14) to 4.19, whose
+charger driver is identical to the 4.14 begonia one, keeping every
+stock safety limit in place.
+
+Fixes:
+- Wired QC2 at 9V no longer gets the wireless-HVDCP 1.2A clamp.
+- chg2 cut-off threshold is 500mA when parallel_vbus already halved the
+  AICR, so dual charging no longer drops to single on 15-18W adapters.
+- PD single-charger fallback uses the HVDCP single cap (2.5A) instead of
+  the 500mA DT pd_charger_current.
+- Charging paused by charger_check_status() stays paused across EOC,
+  recharge and plug-in state transitions.
+
+Charge control in /sys/kernel/battery_protection (POX-compatible names):
+bypass_mode, charge_limit (50-99%, 5% hysteresis), thermal_guard,
+temp_limit (30-55C, 2C hysteresis), charge_watt (5-18W ceiling),
+status, battery_soc, battery_temp. Over-voltage (4.45V) and brownout
+guards from POX are kept.
+
+Deliberately NOT ported (limits kept):
+- POX thermal floors that overrode the thermal daemon below 48C.
+- Raised NON_STD / Apple / CDP currents and 500mA SDP / type-C rp-error
+  fallbacks removal; USB host stays at 500mA.
+- Skipping shutdown when the battery is missing.
+- Forcing dual charging on DCP/non-standard chargers and bypassing the
+  JEITA dual-charging check.
+- Currents are never raised above the DT ta_ac values; charge_watt is a
+  ceiling only.
+POX compared battery_temp (degC) against deci-degree constants; this
+port uses degC.
+---
+ .../supply/mediatek/charger/mtk_charger.c     | 286 ++++++++++++++++++
+ .../mediatek/charger/mtk_charger_intf.h       |   8 +
+ .../charger/mtk_dual_switch_charging.c        |  55 +++-
+ 3 files changed, 345 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/power/supply/mediatek/charger/mtk_charger.c b/drivers/power/supply/mediatek/charger/mtk_charger.c
+index 96cad1cfd..235103f2e 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_charger.c
++++ b/drivers/power/supply/mediatek/charger/mtk_charger.c
+@@ -1799,6 +1799,100 @@ static void mtk_chg_get_tchg(struct charger_manager *info)
+ 	}
+ }
+ 
++/*
++ * Charge control, ported from the POX begonia kernel with its safety
++ * limits kept. Exposed in /sys/kernel/battery_protection (same node
++ * names as POX so its manager app keeps working).
++ *
++ * Unlike the POX original, temperatures are in degrees Celsius, which is
++ * what battery_get_bat_temperature() returns on this platform (POX
++ * compared them against deci-degree constants, so its thermal checks
++ * never triggered).
++ */
++enum chg_ctl_reason {
++	CHG_CTL_NONE = 0,
++	CHG_CTL_BYPASS,
++	CHG_CTL_LIMIT,
++	CHG_CTL_THERMAL,
++	CHG_CTL_OVP,
++};
++
++static int chg_ctl_bypass;		/* 1: hold charging, run from VBUS */
++static int chg_ctl_limit = 100;		/* stop charging at this UI SoC */
++static int chg_ctl_thermal_guard;	/* extra battery temp cut-off */
++static int chg_ctl_temp_limit = 45;	/* degC, 30..55 */
++static int chg_ctl_watt = CHG_CTL_WATT_MAX;
++static int chg_ctl_reason = CHG_CTL_NONE;
++
++int mtk_chg_ctl_watt_get(void)
++{
++	return READ_ONCE(chg_ctl_watt);
++}
++EXPORT_SYMBOL(mtk_chg_ctl_watt_get);
++
++/* Returns false if charging must be held off right now. */
++static bool chg_ctl_allow_charging(int temperature)
++{
++	static bool vhigh_hold, vlow_hold, lowsoc_hold;
++	int uisoc = battery_get_uisoc();
++	int vbat = battery_get_bat_voltage(); /* mV */
++
++	/* Over-voltage guard (above every JEITA CV), 50 mV hysteresis */
++	if (vbat > 4450)
++		vhigh_hold = true;
++	else if (vbat < 4400)
++		vhigh_hold = false;
++
++	/* Brownout guard: never pause charging on a nearly empty cell */
++	if (vbat < 3300)
++		vlow_hold = true;
++	else if (vbat > 3350)
++		vlow_hold = false;
++
++	if (uisoc < 20)
++		lowsoc_hold = true;
++	else if (uisoc > 22)
++		lowsoc_hold = false;
++
++	if (vhigh_hold) {
++		chg_ctl_reason = CHG_CTL_OVP;
++		chr_err("chg_ctl: vbat %dmV over-voltage, charging held off\n",
++			vbat);
++		return false;
++	}
++
++	if (vlow_hold || lowsoc_hold) {
++		chg_ctl_reason = CHG_CTL_NONE;
++		return true;
++	}
++
++	if (chg_ctl_bypass) {
++		chg_ctl_reason = CHG_CTL_BYPASS;
++		return false;
++	}
++
++	if (chg_ctl_limit < 100) {
++		if (uisoc >= chg_ctl_limit ||
++		    (chg_ctl_reason == CHG_CTL_LIMIT &&
++		     uisoc > chg_ctl_limit - 5)) {
++			chg_ctl_reason = CHG_CTL_LIMIT;
++			return false;
++		}
++	}
++
++	if (chg_ctl_thermal_guard) {
++		if (temperature >= chg_ctl_temp_limit ||
++		    (chg_ctl_reason == CHG_CTL_THERMAL &&
++		     temperature > chg_ctl_temp_limit - 2)) {
++			chg_ctl_reason = CHG_CTL_THERMAL;
++			return false;
++		}
++	}
++
++	chg_ctl_reason = CHG_CTL_NONE;
++	return true;
++}
++
+ static void charger_check_status(struct charger_manager *info)
+ {
+ 	bool charging = true;
+@@ -1866,9 +1960,13 @@ static void charger_check_status(struct charger_manager *info)
+ 
+ 	if (!mtk_chg_check_vbus(info)) {
+ 		charging = false;
++		chg_ctl_reason = CHG_CTL_NONE;
+ 		goto stop_charging;
+ 	}
+ 
++	if (!chg_ctl_allow_charging(temperature))
++		charging = false;
++
+ 	if (info->cmd_discharging)
+ 		charging = false;
+ 	if (info->safety_timeout)
+@@ -3366,6 +3464,192 @@ PROC_FOPS_RW(en_power_path);
+ PROC_FOPS_RW(en_safety_timer);
+ 
+ /* Create sysfs and procfs attributes */
++static void chg_ctl_kick(void)
++{
++	if (pinfo) {
++		_mtk_charger_change_current_setting(pinfo);
++		_wake_up_charger(pinfo);
++	}
++}
++
++static ssize_t bypass_mode_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", chg_ctl_bypass);
++}
++
++static ssize_t bypass_mode_store(struct kobject *kobj,
++				 struct kobj_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 10, &val))
++		return -EINVAL;
++	chg_ctl_bypass = !!val;
++	chg_ctl_kick();
++	return count;
++}
++
++static ssize_t charge_limit_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", chg_ctl_limit);
++}
++
++static ssize_t charge_limit_store(struct kobject *kobj,
++				  struct kobj_attribute *attr,
++				  const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 10, &val))
++		return -EINVAL;
++	/* <50 (e.g. 0 from the health HAL) or >=100 means no limit */
++	if (val < 50 || val >= 100)
++		val = 100;
++	chg_ctl_limit = val;
++	if (chg_ctl_reason == CHG_CTL_LIMIT)
++		chg_ctl_reason = CHG_CTL_NONE;
++	chg_ctl_kick();
++	return count;
++}
++
++static ssize_t thermal_guard_show(struct kobject *kobj,
++				  struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", chg_ctl_thermal_guard);
++}
++
++static ssize_t thermal_guard_store(struct kobject *kobj,
++				   struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 10, &val))
++		return -EINVAL;
++	chg_ctl_thermal_guard = !!val;
++	chg_ctl_kick();
++	return count;
++}
++
++static ssize_t temp_limit_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", chg_ctl_temp_limit);
++}
++
++static ssize_t temp_limit_store(struct kobject *kobj,
++				struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 10, &val))
++		return -EINVAL;
++	chg_ctl_temp_limit = clamp(val, 30, 55);
++	chg_ctl_kick();
++	return count;
++}
++
++static ssize_t charge_watt_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", chg_ctl_watt);
++}
++
++static ssize_t charge_watt_store(struct kobject *kobj,
++				 struct kobj_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 10, &val))
++		return -EINVAL;
++	/* A ceiling only: it can never raise current above DT limits */
++	WRITE_ONCE(chg_ctl_watt,
++		   clamp(val, CHG_CTL_WATT_MIN, CHG_CTL_WATT_MAX));
++	chg_ctl_kick();
++	return count;
++}
++
++static ssize_t status_show(struct kobject *kobj,
++			   struct kobj_attribute *attr, char *buf)
++{
++	if (!pinfo || !mtk_chg_check_vbus(pinfo))
++		return scnprintf(buf, PAGE_SIZE, "DISCHARGING\n");
++
++	switch (chg_ctl_reason) {
++	case CHG_CTL_BYPASS:
++		return scnprintf(buf, PAGE_SIZE, "BYPASS_MODE\n");
++	case CHG_CTL_LIMIT:
++		return scnprintf(buf, PAGE_SIZE, "CHARGE_LIMIT_REACHED (%d%%)\n",
++				 chg_ctl_limit);
++	case CHG_CTL_THERMAL:
++		return scnprintf(buf, PAGE_SIZE, "THERMAL_GUARD_ACTIVE (%dC)\n",
++				 chg_ctl_temp_limit);
++	case CHG_CTL_OVP:
++		return scnprintf(buf, PAGE_SIZE, "OVER_VOLTAGE_GUARD\n");
++	default:
++		return scnprintf(buf, PAGE_SIZE, "CHARGING\n");
++	}
++}
++
++static ssize_t battery_soc_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", battery_get_uisoc());
++}
++
++static ssize_t battery_temp_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n",
++			 pinfo ? pinfo->battery_temp : 0);
++}
++
++static struct kobj_attribute chg_ctl_bypass_attr = __ATTR_RW(bypass_mode);
++static struct kobj_attribute chg_ctl_limit_attr = __ATTR_RW(charge_limit);
++static struct kobj_attribute chg_ctl_tguard_attr = __ATTR_RW(thermal_guard);
++static struct kobj_attribute chg_ctl_tlimit_attr = __ATTR_RW(temp_limit);
++static struct kobj_attribute chg_ctl_watt_attr = __ATTR_RW(charge_watt);
++static struct kobj_attribute chg_ctl_status_attr = __ATTR_RO(status);
++static struct kobj_attribute chg_ctl_soc_attr = __ATTR_RO(battery_soc);
++static struct kobj_attribute chg_ctl_temp_attr = __ATTR_RO(battery_temp);
++
++static struct attribute *chg_ctl_attrs[] = {
++	&chg_ctl_bypass_attr.attr,
++	&chg_ctl_limit_attr.attr,
++	&chg_ctl_tguard_attr.attr,
++	&chg_ctl_tlimit_attr.attr,
++	&chg_ctl_watt_attr.attr,
++	&chg_ctl_status_attr.attr,
++	&chg_ctl_soc_attr.attr,
++	&chg_ctl_temp_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group chg_ctl_attr_group = {
++	.attrs = chg_ctl_attrs,
++};
++
++static void chg_ctl_setup_sysfs(void)
++{
++	struct kobject *kobj;
++
++	kobj = kobject_create_and_add("battery_protection", kernel_kobj);
++	if (!kobj) {
++		chr_err("chg_ctl: failed to create kobject\n");
++		return;
++	}
++
++	if (sysfs_create_group(kobj, &chg_ctl_attr_group)) {
++		chr_err("chg_ctl: failed to create sysfs group\n");
++		kobject_put(kobj);
++	}
++}
++
+ static int mtk_charger_setup_files(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+@@ -3429,6 +3713,8 @@ static int mtk_charger_setup_files(struct platform_device *pdev)
+ 	proc_create_data("en_safety_timer", 0644, battery_dir,
+ 			&mtk_chg_en_safety_timer_fops, info);
+ 
++	chg_ctl_setup_sysfs();
++
+ _out:
+ 	return ret;
+ }
+diff --git a/drivers/power/supply/mediatek/charger/mtk_charger_intf.h b/drivers/power/supply/mediatek/charger/mtk_charger_intf.h
+index 223d1bee2..621566698 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_charger_intf.h
++++ b/drivers/power/supply/mediatek/charger/mtk_charger_intf.h
+@@ -326,6 +326,14 @@ struct charger_data {
+ 	int junction_temp_max;
+ };
+ 
++/*
++ * Charge control (ported from the POX begonia kernel). These knobs can
++ * only lower or pause charging: DT/thermal/JEITA limits stay in force.
++ */
++#define CHG_CTL_WATT_MAX	18
++#define CHG_CTL_WATT_MIN	5
++extern int mtk_chg_ctl_watt_get(void);
++
+ struct charger_manager {
+ 	bool init_done;
+ 	const char *algorithm_name;
+diff --git a/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c b/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c
+index 14d1f3680..ab54c8393 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c
++++ b/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c
+@@ -392,8 +392,13 @@ dual_swchg_select_charging_current_limit(struct charger_manager *info)
+ 					= info->data.chg1_ta_ac_charger_current;
+ 				pdata2->charging_current_limit
+ 					= info->data.chg2_ta_ac_charger_current;
++				/*
++				 * Only clamp for wireless HVDCP; wired QC2 at 9V
++				 * keeps the DT ta_ac currents (fix from POX).
++				 */
+ 				if (info->wireless_status == WIRELESS_CHG_HVDCP ||
+-					((swchgalg->vbus_mv > HVDCP2P0_VOLATGE) &&
++					(info->wireless_status != WIRELESS_NULL &&
++					(swchgalg->vbus_mv > HVDCP2P0_VOLATGE) &&
+ 					(info->hvdcp_type == HVDCP))) {
+ 					//wireless hvdcp support 9V/1.5A,set total current 2.4A
+ 					pdata->charging_current_limit
+@@ -526,6 +531,27 @@ dual_swchg_select_charging_current_limit(struct charger_manager *info)
+ 		pdata2->input_current_limit = pdata2->input_current_limit / 2;
+ 	}
+ 
++	/*
++	 * Charge control: cap total adapter power at charge_watt (5..18W).
++	 * It only ever scales the limits down, never above DT/thermal ones.
++	 */
++	if (swchgalg->vbus_mv > 0) {
++		int watt = mtk_chg_ctl_watt_get();
++		int in1 = max(pdata->input_current_limit, 0);
++		/* count chg2 even if off now: it may be enabled this cycle */
++		int in2 = max(pdata2->input_current_limit, 0);
++		int cap = (int)div_u64((u64)watt * 1000000000ULL,
++				       swchgalg->vbus_mv);
++
++		if (in1 + in2 > cap) {
++			pdata->input_current_limit =
++				(int)div_u64((u64)in1 * cap, in1 + in2);
++			if (in2)
++				pdata2->input_current_limit = cap -
++					pdata->input_current_limit;
++		}
++	}
++
+ 	pr_debug("force:%d %d thermal:(%d %d,%d %d)(%d %d %d)setting:(%d %d)(%d %d)",
+ 		_uA_to_mA(pdata->force_charging_current),
+ 		_uA_to_mA(pdata2->force_charging_current),
+@@ -698,9 +724,15 @@ static void dual_swchg_turn_on_charging(struct charger_manager *info)
+ 			chg1_enable = false;
+ 			chg2_enable = false;
+ 			pr_debug("chg1's aicr is set to 0mA, turn off\n");
+-		} else if (info->chg2_data.input_current_limit < 1000000) {
++		} else if (info->chg2_data.input_current_limit <
++			   (info->data.parallel_vbus ? 500000 : 1000000)) {
++			/*
++			 * With parallel_vbus the AICR is already split in half,
++			 * so a 1A cut-off dropped chg2 on 15-18W adapters and
++			 * fell back to single-charger mode (fix from POX).
++			 */
+ 			chg2_enable = false;
+-			pr_debug("chg2's aicr is less than 1A, turn off\n");
++			pr_debug("chg2's aicr too low, turn off\n");
+ 		}
+ 
+ 		if (check_start_dual_charging_status(info)) {
+@@ -804,8 +836,14 @@ static void dual_swchg_turn_on_charging(struct charger_manager *info)
+ 
+ 			if (mtk_pdc_check_charger(info)) {
+ 				if (info->chg1_data.thermal_charging_current_limit == -1) {
++					/*
++					 * pd_charger_current is 500mA in DT, which
++					 * starved single-charger PD; use the same cap
++					 * as the HVDCP single path (fix from POX).
++					 */
+ 					charger_dev_set_charging_current(info->chg1_dev,
+-						info->data.pd_charger_current);
++						max_t(int, info->data.pd_charger_current,
++						      SINGLE_THERMAL_CHG_CURRENT));
+ 				}
+ 			}
+ 
+@@ -1103,6 +1141,15 @@ static int mtk_dual_switch_charging_run(struct charger_manager *info)
+ 		}
+ 	}
+ 
++	/*
++	 * Charging paused by charger_check_status() (JEITA, thermal, charge
++	 * control) must survive EOC/recharge/plug-in state transitions;
++	 * otherwise dual_swchg_turn_on_charging() silently re-enables it.
++	 * CHR_ERROR recovers by itself once can_charging is true again.
++	 */
++	if (!info->can_charging)
++		swchgalg->state = CHR_ERROR;
++
+ 	switch (swchgalg->state) {
+ 	case CHR_CC:
+ 	case CHR_TUNING:
+-- 
+2.43.0
+

@@ -1,0 +1,79 @@
+From befbe43c59e2465fd3ba7466b228ea58dea74ab0 Mon Sep 17 00:00:00 2001
+From: NikO <niko@localhost>
+Date: Thu, 17 Dec 2026 09:50:37 -0500
+Subject: [PATCH 2/5] sched: schedutil: Scale rate limits by Kprofiles mode
+
+Battery (1): double up_rate_limit, halve down_rate_limit and skip
+iowait boosting. Performance (3): quarter up_rate_limit and double
+down_rate_limit. Disabled (0) and balanced (2) keep the tunables set
+by userspace untouched.
+---
+ kernel/sched/cpufreq_schedutil.c | 32 ++++++++++++++++++++++++++++++--
+ 1 file changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/sched/cpufreq_schedutil.c b/kernel/sched/cpufreq_schedutil.c
+index b7db20ebf..caac51dcd 100644
+--- a/kernel/sched/cpufreq_schedutil.c
++++ b/kernel/sched/cpufreq_schedutil.c
+@@ -14,6 +14,7 @@
+ #include "sched.h"
+ 
+ #include <linux/sched/cpufreq.h>
++#include <linux/kprofiles.h>
+ #include <trace/events/power.h>
+ #include "cpufreq_schedutil.h"
+ 
+@@ -140,14 +141,37 @@ static bool sugov_up_down_rate_limit(struct sugov_policy *sg_policy, u64 time,
+ {
+ 	s64 delta_ns;
+ 
++	s64 up_delay = sg_policy->up_rate_delay_ns;
++	s64 down_delay = sg_policy->down_rate_delay_ns;
++
++	/*
++	 * Kprofiles: scale the user-set rate limits instead of replacing
++	 * them, so tunables written by the power HAL keep their meaning.
++	 *  battery:     ramp up slower, drop faster
++	 *  performance: ramp up faster, hold high freqs a bit longer
++	 *  disabled/balanced: untouched
++	 */
++	switch (kp_active_mode()) {
++	case KP_MODE_BATTERY:
++		up_delay <<= 1;
++		down_delay >>= 1;
++		break;
++	case KP_MODE_PERFORMANCE:
++		up_delay >>= 2;
++		down_delay <<= 1;
++		break;
++	default:
++		break;
++	}
++
+ 	delta_ns = time - sg_policy->last_freq_update_time;
+ 
+ 	if (next_freq > sg_policy->next_freq &&
+-	    delta_ns < sg_policy->up_rate_delay_ns)
++	    delta_ns < up_delay)
+ 			return true;
+ 
+ 	if (next_freq < sg_policy->next_freq &&
+-	    delta_ns < sg_policy->down_rate_delay_ns)
++	    delta_ns < down_delay)
+ 			return true;
+ 
+ 	return false;
+@@ -443,6 +467,10 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
+ 	if (!set_iowait_boost)
+ 		return;
+ 
++	/* Kprofiles: no IO-wait frequency boosting in battery mode */
++	if (kp_active_mode() == KP_MODE_BATTERY)
++		return;
++
+ 	/* Ensure boost doubles only one time at each request */
+ 	if (sg_cpu->iowait_boost_pending)
+ 		return;
+-- 
+2.43.0
+

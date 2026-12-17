@@ -1,0 +1,29 @@
+From 0d9ed34c5da8b2520b1c33d912f83758e1fc8617 Mon Sep 17 00:00:00 2001
+From: NikO <niko@localhost>
+Date: Thu, 17 Dec 2026 09:50:38 -0500
+Subject: [PATCH 3/5] arm64: configs: begonia: Enable Kprofiles with FB auto
+ mode
+
+Default mode 0 (disabled) so behaviour is unchanged until userspace
+writes /sys/kernel/kprofiles/kp_mode. Screen-off forces battery mode
+via fb_notifier, which mtkfb and the begonia touch drivers already use.
+---
+ arch/arm64/configs/vendor/begonia.config | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index b6353bcb7..9ceb26d72 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -117,3 +117,8 @@ CONFIG_BFQ_GROUP_IOSCHED=y
+ CONFIG_TCP_CONG_BBR=y
+ CONFIG_NET_SCH_FQ_CODEL=y
+ CONFIG_NET_SCH_FQ=y
++
++# Kprofiles
++CONFIG_KPROFILES=y
++CONFIG_KP_DEFAULT_MODE=0
++CONFIG_AUTO_KPROFILES_FB=y
+-- 
+2.43.0
+

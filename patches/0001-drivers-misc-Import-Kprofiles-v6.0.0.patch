@@ -1,0 +1,1000 @@
+From a027a93464e6c5682d9d92c820d0ce9e46085949 Mon Sep 17 00:00:00 2001
+From: NikO <niko@localhost>
+Date: Thu, 17 Dec 2026 09:50:37 -0500
+Subject: [PATCH 1/5] drivers: misc: Import Kprofiles v6.0.0
+
+Import Kprofiles from https://github.com/dakkshesh07/Kprofiles (82441db).
+
+Local fixes on top of upstream:
+- kp_set_mode(): do not call the blocking notifier chain while holding
+  a spinlock (sleeping in atomic context), and release the lock on the
+  invalid-level error path.
+- kp_set_mode_rollback(): validate the level before taking the mutex so
+  the error path no longer returns with the mutex held.
+- kp_active_mode(): never fire the blocking notifier from here; it is
+  called from atomic context (schedutil, under rq->lock).
+- kp_mode_store(): notify registered clients on userspace mode changes.
+- Built-in only (bool), since core kernel code calls the API.
+- Add include/linux/kprofiles.h with stubs for !CONFIG_KPROFILES.
+---
+ drivers/misc/Kconfig             |   1 +
+ drivers/misc/Makefile            |   1 +
+ drivers/misc/kprofiles/Kconfig   |  88 +++++++
+ drivers/misc/kprofiles/LICENSE   | 339 ++++++++++++++++++++++++
+ drivers/misc/kprofiles/Makefile  |   7 +
+ drivers/misc/kprofiles/main.c    | 425 +++++++++++++++++++++++++++++++
+ drivers/misc/kprofiles/version.h |   8 +
+ include/linux/kprofiles.h        |  37 +++
+ 8 files changed, 906 insertions(+)
+ create mode 100644 drivers/misc/kprofiles/Kconfig
+ create mode 100644 drivers/misc/kprofiles/LICENSE
+ create mode 100644 drivers/misc/kprofiles/Makefile
+ create mode 100644 drivers/misc/kprofiles/main.c
+ create mode 100644 drivers/misc/kprofiles/version.h
+ create mode 100644 include/linux/kprofiles.h
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index b0dfa0096..ee7894711 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -548,4 +548,5 @@ source "drivers/misc/cxl/Kconfig"
+ source "drivers/misc/ocxl/Kconfig"
+ source "drivers/misc/cardreader/Kconfig"
+ source "drivers/misc/mediatek/Kconfig"
++source "drivers/misc/kprofiles/Kconfig"
+ endmenu
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index e9c1960b9..1b0f2f4e3 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -51,6 +51,7 @@ obj-$(CONFIG_SRAM_EXEC)		+= sram-exec.o
+ obj-y				+= mic/
+ obj-$(CONFIG_GENWQE)		+= genwqe/
+ obj-$(CONFIG_ECHO)		+= echo/
++obj-$(CONFIG_KPROFILES)		+= kprofiles/
+ obj-$(CONFIG_VEXPRESS_SYSCFG)	+= vexpress-syscfg.o
+ obj-$(CONFIG_CXL_BASE)		+= cxl/
+ obj-$(CONFIG_ASPEED_LPC_CTRL)	+= aspeed-lpc-ctrl.o
+diff --git a/drivers/misc/kprofiles/Kconfig b/drivers/misc/kprofiles/Kconfig
+new file mode 100644
+index 000000000..54ae3284b
+--- /dev/null
++++ b/drivers/misc/kprofiles/Kconfig
+@@ -0,0 +1,88 @@
++# SPDX-License-Identifier: GPL-2.0
++#
++# Copyright (C) 2021-2023 Dakkshesh <dakkshesh5@gmail.com>.
++
++config KPROFILES
++	bool "Kprofiles Kernel Module"
++	default y
++	help
++	  This allows you to regulate in-kernel activities in a profile-oriented manner.
++	  It creates a sysfs node which can be used to change profiles via userspace.
++	  It provides 4 profile modes: Disabled, Battery, Balanced and Performance.
++
++	  The former can be used to disable/enable or tune kernel activities according
++	  to a profile mode. Check the README.md for more information.
++
++	  It's safe to say Y here, as the driver isn't very demanding and is only
++	  used when developer uses the exported API functions in an another driver.
++
++if KPROFILES
++
++config KP_DEFAULT_MODE
++	int "Default mode number for kp_mode"
++	range 0 3
++	default 0
++	help
++	  Kprofiles will activate this mode during boot-up.
++
++config AUTO_KPROFILES
++	bool
++	help
++	  This option is selected if one of the Auto Kprofiles options is enabled.
++
++choice
++	prompt "Auto Kprofiles support"
++	default AUTO_KPROFILES_NONE
++	help
++	  This option toggles the automated mode changer in Kprofile. When enabled,
++	  Kprofiles will utilise the notifier API(s) to transition between presently
++	  active mode and battery mode based on the device's screen state. Because
++	  of notifier API requirements, it is disabled by default.
++
++	  If unsure, select AUTO_KPROFILES_NONE.
++
++config AUTO_KPROFILES_MSM_DRM
++	bool "Auto Kprofiles using msm_drm_notifier"
++	depends on DRM_MSM
++	select AUTO_KPROFILES
++	help
++	  Select this to enable Kprofile's automatic mode changer via msm_drm_notifier.
++	  When this option is enabled, Kprofiles will automatically switch to battery
++	  mode when device screen turns off and will switch back to previously active
++	  mode when the device wakes up.
++
++config AUTO_KPROFILES_MI_DRM
++	bool "Auto Kprofiles using mi_drm_notifier"
++	depends on !DRM_MSM
++	select AUTO_KPROFILES
++	help
++	  Select this to enable Kprofile's automatic mode changer via mi_drm_notifier.
++	  When this option is enabled, Kprofiles will automatically switch to battery
++	  mode when device screen turns off and will switch back to previously active
++	  mode when the device wakes up.
++
++config AUTO_KPROFILES_FB
++	bool "Auto Kprofiles using fb_notifier"
++	depends on FB
++	select AUTO_KPROFILES
++	help
++	  Select this to enable Kprofile's automatic mode changer via fb_notifier.
++	  When this option is enabled, Kprofiles will automatically switch to
++	  battery mode when device screen turns off and will switch back to
++	  previously active mode when the device wakes up.
++
++config AUTO_KPROFILES_NONE
++	bool "None"
++	help
++	  Select this to build Kprofiles without auto Kprofiles.
++
++endchoice
++
++config KP_VERBOSE_DEBUG
++	bool "Verbose Kprofiles debugging"
++	default n
++	help
++	  Say Y here if you are testing Kprofiles or trying to
++	  debug and indentify problems.
++
++endif # if KPROFILES
+diff --git a/drivers/misc/kprofiles/LICENSE b/drivers/misc/kprofiles/LICENSE
+new file mode 100644
+index 000000000..d159169d1
+--- /dev/null
++++ b/drivers/misc/kprofiles/LICENSE
+@@ -0,0 +1,339 @@
++                    GNU GENERAL PUBLIC LICENSE
++                       Version 2, June 1991
++
++ Copyright (C) 1989, 1991 Free Software Foundation, Inc.,
++ 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ Everyone is permitted to copy and distribute verbatim copies
++ of this license document, but changing it is not allowed.
++
++                            Preamble
++
++  The licenses for most software are designed to take away your
++freedom to share and change it.  By contrast, the GNU General Public
++License is intended to guarantee your freedom to share and change free
++software--to make sure the software is free for all its users.  This
++General Public License applies to most of the Free Software
++Foundation's software and to any other program whose authors commit to
++using it.  (Some other Free Software Foundation software is covered by
++the GNU Lesser General Public License instead.)  You can apply it to
++your programs, too.
++
++  When we speak of free software, we are referring to freedom, not
++price.  Our General Public Licenses are designed to make sure that you
++have the freedom to distribute copies of free software (and charge for
++this service if you wish), that you receive source code or can get it
++if you want it, that you can change the software or use pieces of it
++in new free programs; and that you know you can do these things.
++
++  To protect your rights, we need to make restrictions that forbid
++anyone to deny you these rights or to ask you to surrender the rights.
++These restrictions translate to certain responsibilities for you if you
++distribute copies of the software, or if you modify it.
++
++  For example, if you distribute copies of such a program, whether
++gratis or for a fee, you must give the recipients all the rights that
++you have.  You must make sure that they, too, receive or can get the
++source code.  And you must show them these terms so they know their
++rights.
++
++  We protect your rights with two steps: (1) copyright the software, and
++(2) offer you this license which gives you legal permission to copy,
++distribute and/or modify the software.
++
++  Also, for each author's protection and ours, we want to make certain
++that everyone understands that there is no warranty for this free
++software.  If the software is modified by someone else and passed on, we
++want its recipients to know that what they have is not the original, so
++that any problems introduced by others will not reflect on the original
++authors' reputations.
++
++  Finally, any free program is threatened constantly by software
++patents.  We wish to avoid the danger that redistributors of a free
++program will individually obtain patent licenses, in effect making the
++program proprietary.  To prevent this, we have made it clear that any
++patent must be licensed for everyone's free use or not licensed at all.
++
++  The precise terms and conditions for copying, distribution and
++modification follow.
++
++                    GNU GENERAL PUBLIC LICENSE
++   TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
++
++  0. This License applies to any program or other work which contains
++a notice placed by the copyright holder saying it may be distributed
++under the terms of this General Public License.  The "Program", below,
++refers to any such program or work, and a "work based on the Program"
++means either the Program or any derivative work under copyright law:
++that is to say, a work containing the Program or a portion of it,
++either verbatim or with modifications and/or translated into another
++language.  (Hereinafter, translation is included without limitation in
++the term "modification".)  Each licensee is addressed as "you".
++
++Activities other than copying, distribution and modification are not
++covered by this License; they are outside its scope.  The act of
++running the Program is not restricted, and the output from the Program
++is covered only if its contents constitute a work based on the
++Program (independent of having been made by running the Program).
++Whether that is true depends on what the Program does.
++
++  1. You may copy and distribute verbatim copies of the Program's
++source code as you receive it, in any medium, provided that you
++conspicuously and appropriately publish on each copy an appropriate
++copyright notice and disclaimer of warranty; keep intact all the
++notices that refer to this License and to the absence of any warranty;
++and give any other recipients of the Program a copy of this License
++along with the Program.
++
++You may charge a fee for the physical act of transferring a copy, and
++you may at your option offer warranty protection in exchange for a fee.
++
++  2. You may modify your copy or copies of the Program or any portion
++of it, thus forming a work based on the Program, and copy and
++distribute such modifications or work under the terms of Section 1
++above, provided that you also meet all of these conditions:
++
++    a) You must cause the modified files to carry prominent notices
++    stating that you changed the files and the date of any change.
++
++    b) You must cause any work that you distribute or publish, that in
++    whole or in part contains or is derived from the Program or any
++    part thereof, to be licensed as a whole at no charge to all third
++    parties under the terms of this License.
++
++    c) If the modified program normally reads commands interactively
++    when run, you must cause it, when started running for such
++    interactive use in the most ordinary way, to print or display an
++    announcement including an appropriate copyright notice and a
++    notice that there is no warranty (or else, saying that you provide
++    a warranty) and that users may redistribute the program under
++    these conditions, and telling the user how to view a copy of this
++    License.  (Exception: if the Program itself is interactive but
++    does not normally print such an announcement, your work based on
++    the Program is not required to print an announcement.)
++
++These requirements apply to the modified work as a whole.  If
++identifiable sections of that work are not derived from the Program,
++and can be reasonably considered independent and separate works in
++themselves, then this License, and its terms, do not apply to those
++sections when you distribute them as separate works.  But when you
++distribute the same sections as part of a whole which is a work based
++on the Program, the distribution of the whole must be on the terms of
++this License, whose permissions for other licensees extend to the
++entire whole, and thus to each and every part regardless of who wrote it.
++
++Thus, it is not the intent of this section to claim rights or contest
++your rights to work written entirely by you; rather, the intent is to
++exercise the right to control the distribution of derivative or
++collective works based on the Program.
++
++In addition, mere aggregation of another work not based on the Program
++with the Program (or with a work based on the Program) on a volume of
++a storage or distribution medium does not bring the other work under
++the scope of this License.
++
++  3. You may copy and distribute the Program (or a work based on it,
++under Section 2) in object code or executable form under the terms of
++Sections 1 and 2 above provided that you also do one of the following:
++
++    a) Accompany it with the complete corresponding machine-readable
++    source code, which must be distributed under the terms of Sections
++    1 and 2 above on a medium customarily used for software interchange; or,
++
++    b) Accompany it with a written offer, valid for at least three
++    years, to give any third party, for a charge no more than your
++    cost of physically performing source distribution, a complete
++    machine-readable copy of the corresponding source code, to be
++    distributed under the terms of Sections 1 and 2 above on a medium
++    customarily used for software interchange; or,
++
++    c) Accompany it with the information you received as to the offer
++    to distribute corresponding source code.  (This alternative is
++    allowed only for noncommercial distribution and only if you
++    received the program in object code or executable form with such
++    an offer, in accord with Subsection b above.)
++
++The source code for a work means the preferred form of the work for
++making modifications to it.  For an executable work, complete source
++code means all the source code for all modules it contains, plus any
++associated interface definition files, plus the scripts used to
++control compilation and installation of the executable.  However, as a
++special exception, the source code distributed need not include
++anything that is normally distributed (in either source or binary
++form) with the major components (compiler, kernel, and so on) of the
++operating system on which the executable runs, unless that component
++itself accompanies the executable.
++
++If distribution of executable or object code is made by offering
++access to copy from a designated place, then offering equivalent
++access to copy the source code from the same place counts as
++distribution of the source code, even though third parties are not
++compelled to copy the source along with the object code.
++
++  4. You may not copy, modify, sublicense, or distribute the Program
++except as expressly provided under this License.  Any attempt
++otherwise to copy, modify, sublicense or distribute the Program is
++void, and will automatically terminate your rights under this License.
++However, parties who have received copies, or rights, from you under
++this License will not have their licenses terminated so long as such
++parties remain in full compliance.
++
++  5. You are not required to accept this License, since you have not
++signed it.  However, nothing else grants you permission to modify or
++distribute the Program or its derivative works.  These actions are
++prohibited by law if you do not accept this License.  Therefore, by
++modifying or distributing the Program (or any work based on the
++Program), you indicate your acceptance of this License to do so, and
++all its terms and conditions for copying, distributing or modifying
++the Program or works based on it.
++
++  6. Each time you redistribute the Program (or any work based on the
++Program), the recipient automatically receives a license from the
++original licensor to copy, distribute or modify the Program subject to
++these terms and conditions.  You may not impose any further
++restrictions on the recipients' exercise of the rights granted herein.
++You are not responsible for enforcing compliance by third parties to
++this License.
++
++  7. If, as a consequence of a court judgment or allegation of patent
++infringement or for any other reason (not limited to patent issues),
++conditions are imposed on you (whether by court order, agreement or
++otherwise) that contradict the conditions of this License, they do not
++excuse you from the conditions of this License.  If you cannot
++distribute so as to satisfy simultaneously your obligations under this
++License and any other pertinent obligations, then as a consequence you
++may not distribute the Program at all.  For example, if a patent
++license would not permit royalty-free redistribution of the Program by
++all those who receive copies directly or indirectly through you, then
++the only way you could satisfy both it and this License would be to
++refrain entirely from distribution of the Program.
++
++If any portion of this section is held invalid or unenforceable under
++any particular circumstance, the balance of the section is intended to
++apply and the section as a whole is intended to apply in other
++circumstances.
++
++It is not the purpose of this section to induce you to infringe any
++patents or other property right claims or to contest validity of any
++such claims; this section has the sole purpose of protecting the
++integrity of the free software distribution system, which is
++implemented by public license practices.  Many people have made
++generous contributions to the wide range of software distributed
++through that system in reliance on consistent application of that
++system; it is up to the author/donor to decide if he or she is willing
++to distribute software through any other system and a licensee cannot
++impose that choice.
++
++This section is intended to make thoroughly clear what is believed to
++be a consequence of the rest of this License.
++
++  8. If the distribution and/or use of the Program is restricted in
++certain countries either by patents or by copyrighted interfaces, the
++original copyright holder who places the Program under this License
++may add an explicit geographical distribution limitation excluding
++those countries, so that distribution is permitted only in or among
++countries not thus excluded.  In such case, this License incorporates
++the limitation as if written in the body of this License.
++
++  9. The Free Software Foundation may publish revised and/or new versions
++of the General Public License from time to time.  Such new versions will
++be similar in spirit to the present version, but may differ in detail to
++address new problems or concerns.
++
++Each version is given a distinguishing version number.  If the Program
++specifies a version number of this License which applies to it and "any
++later version", you have the option of following the terms and conditions
++either of that version or of any later version published by the Free
++Software Foundation.  If the Program does not specify a version number of
++this License, you may choose any version ever published by the Free Software
++Foundation.
++
++  10. If you wish to incorporate parts of the Program into other free
++programs whose distribution conditions are different, write to the author
++to ask for permission.  For software which is copyrighted by the Free
++Software Foundation, write to the Free Software Foundation; we sometimes
++make exceptions for this.  Our decision will be guided by the two goals
++of preserving the free status of all derivatives of our free software and
++of promoting the sharing and reuse of software generally.
++
++                            NO WARRANTY
++
++  11. BECAUSE THE PROGRAM IS LICENSED FREE OF CHARGE, THERE IS NO WARRANTY
++FOR THE PROGRAM, TO THE EXTENT PERMITTED BY APPLICABLE LAW.  EXCEPT WHEN
++OTHERWISE STATED IN WRITING THE COPYRIGHT HOLDERS AND/OR OTHER PARTIES
++PROVIDE THE PROGRAM "AS IS" WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESSED
++OR IMPLIED, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
++MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE.  THE ENTIRE RISK AS
++TO THE QUALITY AND PERFORMANCE OF THE PROGRAM IS WITH YOU.  SHOULD THE
++PROGRAM PROVE DEFECTIVE, YOU ASSUME THE COST OF ALL NECESSARY SERVICING,
++REPAIR OR CORRECTION.
++
++  12. IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING
++WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MAY MODIFY AND/OR
++REDISTRIBUTE THE PROGRAM AS PERMITTED ABOVE, BE LIABLE TO YOU FOR DAMAGES,
++INCLUDING ANY GENERAL, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES ARISING
++OUT OF THE USE OR INABILITY TO USE THE PROGRAM (INCLUDING BUT NOT LIMITED
++TO LOSS OF DATA OR DATA BEING RENDERED INACCURATE OR LOSSES SUSTAINED BY
++YOU OR THIRD PARTIES OR A FAILURE OF THE PROGRAM TO OPERATE WITH ANY OTHER
++PROGRAMS), EVEN IF SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE
++POSSIBILITY OF SUCH DAMAGES.
++
++                     END OF TERMS AND CONDITIONS
++
++            How to Apply These Terms to Your New Programs
++
++  If you develop a new program, and you want it to be of the greatest
++possible use to the public, the best way to achieve this is to make it
++free software which everyone can redistribute and change under these terms.
++
++  To do so, attach the following notices to the program.  It is safest
++to attach them to the start of each source file to most effectively
++convey the exclusion of warranty; and each file should have at least
++the "copyright" line and a pointer to where the full notice is found.
++
++    <one line to give the program's name and a brief idea of what it does.>
++    Copyright (C) <year>  <name of author>
++
++    This program is free software; you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation; either version 2 of the License, or
++    (at your option) any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License along
++    with this program; if not, write to the Free Software Foundation, Inc.,
++    51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++Also add information on how to contact you by electronic and paper mail.
++
++If the program is interactive, make it output a short notice like this
++when it starts in an interactive mode:
++
++    Gnomovision version 69, Copyright (C) year name of author
++    Gnomovision comes with ABSOLUTELY NO WARRANTY; for details type `show w'.
++    This is free software, and you are welcome to redistribute it
++    under certain conditions; type `show c' for details.
++
++The hypothetical commands `show w' and `show c' should show the appropriate
++parts of the General Public License.  Of course, the commands you use may
++be called something other than `show w' and `show c'; they could even be
++mouse-clicks or menu items--whatever suits your program.
++
++You should also get your employer (if you work as a programmer) or your
++school, if any, to sign a "copyright disclaimer" for the program, if
++necessary.  Here is a sample; alter the names:
++
++  Yoyodyne, Inc., hereby disclaims all copyright interest in the program
++  `Gnomovision' (which makes passes at compilers) written by James Hacker.
++
++  <signature of Ty Coon>, 1 April 1989
++  Ty Coon, President of Vice
++
++This General Public License does not permit incorporating your program into
++proprietary programs.  If your program is a subroutine library, you may
++consider it more useful to permit linking proprietary applications with the
++library.  If this is what you want to do, use the GNU Lesser General
++Public License instead of this License.
+diff --git a/drivers/misc/kprofiles/Makefile b/drivers/misc/kprofiles/Makefile
+new file mode 100644
+index 000000000..1ad01b877
+--- /dev/null
++++ b/drivers/misc/kprofiles/Makefile
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: GPL-2.0
++#
++# Copyright (C) 2021-2023 Dakkshesh <dakkshesh5@gmail.com>.
++
++obj-$(CONFIG_KPROFILES)	+=	kprofiles.o
++
++kprofiles-objs	:=	main.o
+diff --git a/drivers/misc/kprofiles/main.c b/drivers/misc/kprofiles/main.c
+new file mode 100644
+index 000000000..db94d724b
+--- /dev/null
++++ b/drivers/misc/kprofiles/main.c
+@@ -0,0 +1,425 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * KernelSpace Profiles
++ *
++ * This Linux kernel module provides a framework for managing and switching between system profiles or modes
++ * at the kernel level. Each profile represents a specific configuration of kernel features and settings
++ * optimized for different use cases such as battery life, balanced performance, or maximum performance.
++ *
++ * The module supports various subsystems, including MSM DRM, MI DRM, and framebuffer (FB). It integrates
++ * with these subsystems to receive notifications about screen state changes and adjust the active profile
++ * accordingly.
++ *
++ * The module offers functions for setting the profile mode, overriding the mode temporarily, and retrieving
++ * the active profile mode. Profiles can be dynamically switched based on system events, user requests, or
++ * time-based rules.
++ *
++ * For more information and usage examples, refer to the README file at:
++ * https://github.com/beakthoven/Kprofiles/blob/main/README.md
++ *
++ * Copyright (C) 2021-2025 Dakkshesh <dakkshesh5@gmail.com>
++ * Version: 6.0.0
++ * License: GPL-2.0
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#ifdef CONFIG_AUTO_KPROFILES_MSM_DRM
++#include <linux/msm_drm_notify.h>
++#elif defined(CONFIG_AUTO_KPROFILES_MI_DRM)
++#include <drm/drm_notifier_mi.h>
++#elif defined(CONFIG_AUTO_KPROFILES_FB)
++#include <linux/fb.h>
++#endif
++#include "version.h"
++#include <linux/kprofiles.h>
++#include <linux/notifier.h>
++
++#ifdef CONFIG_AUTO_KPROFILES_MSM_DRM
++#define KP_EVENT_BLANK MSM_DRM_EVENT_BLANK
++#define KP_BLANK_POWERDOWN MSM_DRM_BLANK_POWERDOWN
++#define KP_BLANK_UNBLANK MSM_DRM_BLANK_UNBLANK
++#define kp_events msm_drm_notifier
++#elif defined(CONFIG_AUTO_KPROFILES_MI_DRM)
++#define KP_EVENT_BLANK MI_DRM_EVENT_BLANK
++#define KP_BLANK_POWERDOWN MI_DRM_BLANK_POWERDOWN
++#define KP_BLANK_UNBLANK MI_DRM_BLANK_UNBLANK
++#define kp_events mi_drm_notifier
++#elif defined(CONFIG_AUTO_KPROFILES_FB)
++#define KP_EVENT_BLANK FB_EVENT_BLANK
++#define KP_BLANK_POWERDOWN FB_BLANK_POWERDOWN
++#define KP_BLANK_UNBLANK FB_BLANK_UNBLANK
++#define kp_events fb_event
++#endif
++
++static BLOCKING_NOTIFIER_HEAD(kp_mode_notifier);
++unsigned int KP_MODE_CHANGE = 0x80000000;
++EXPORT_SYMBOL(KP_MODE_CHANGE);
++
++static unsigned int kp_override_mode;
++static bool kp_override;
++#ifdef CONFIG_AUTO_KPROFILES
++static bool screen_on = true;
++#endif
++
++static bool auto_kp __read_mostly = !IS_ENABLED(CONFIG_AUTO_KPROFILES_NONE);
++module_param(auto_kp, bool, 0664);
++MODULE_PARM_DESC(auto_kp, "Enable/disable automatic kernel profile management");
++
++static unsigned int kp_mode = CONFIG_KP_DEFAULT_MODE;
++
++static struct kobject *kp_kobj;
++
++DEFINE_MUTEX(kp_set_mode_rb_lock);
++DEFINE_SPINLOCK(kp_set_mode_lock);
++
++#ifdef CONFIG_KP_VERBOSE_DEBUG
++#define kp_dbg(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
++#else
++#define kp_dbg(fmt, ...)
++#endif
++
++#define kp_err(fmt, ...) pr_err(fmt, ##__VA_ARGS__)
++#define kp_info(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
++
++static void kp_trigger_mode_change_event(void);
++
++/**
++ * kp_set_mode_rollback - Change profile to a given mode for a specific duration
++ * @level: The profile mode level to set (0-3)
++ * @duration_ms: The duration to keep the profile mode in milliseconds
++ *
++ * This function changes the profile to the specified mode for a specific
++ * duration during any in-kernel event, and then returns to the previously
++ * active mode.
++ *
++ * Usage example: kp_set_mode_rollback(3, 55);
++ */
++void kp_set_mode_rollback(unsigned int level, unsigned int duration_ms)
++{
++#ifdef CONFIG_AUTO_KPROFILES
++	if (!screen_on) {
++		kp_dbg("Screen is off, skipping mode change.\n");
++		return;
++	}
++#endif
++
++	if (!auto_kp) {
++		kp_dbg("Auto Kprofiles is disabled, skipping mode change.\n");
++		return;
++	}
++
++	if (unlikely(level > 3)) {
++		kp_err("Invalid mode requested, skipping mode change.\n");
++		return;
++	}
++
++	mutex_lock(&kp_set_mode_rb_lock);
++
++	kp_override_mode = level;
++	kp_override = true;
++	kp_trigger_mode_change_event();
++	msleep(duration_ms);
++	kp_override = false;
++	kp_trigger_mode_change_event();
++	mutex_unlock(&kp_set_mode_rb_lock);
++}
++EXPORT_SYMBOL(kp_set_mode_rollback);
++
++static __always_inline int __kp_set_mode(unsigned int level)
++{
++	if (unlikely(level > 3))
++		return -EINVAL;
++
++	kp_mode = level;
++	return 0;
++}
++
++/**
++ * kp_set_mode - Change profile to a given mode
++ * @level: The profile mode level to set (0-3)
++ *
++ * This function changes the profile to the specified mode during any
++ * in-kernel event.
++ *
++ * Usage example: kp_set_mode(3);
++ */
++void kp_set_mode(unsigned int level)
++{
++	int ret = 0;
++
++#ifdef CONFIG_AUTO_KPROFILES
++	if (!screen_on) {
++		kp_dbg("Screen is off, skipping mode change.\n");
++		return;
++	}
++#endif
++
++	if (!auto_kp) {
++		kp_dbg("Auto Kprofiles is disabled, skipping mode change.\n");
++		return;
++	}
++
++	spin_lock(&kp_set_mode_lock);
++	ret = __kp_set_mode(level);
++	spin_unlock(&kp_set_mode_lock);
++	if (ret) {
++		kp_err("Invalid mode requested, skipping mode change.\n");
++		return;
++	}
++
++	/* Blocking notifier chain may sleep: must run outside the spinlock. */
++	kp_trigger_mode_change_event();
++}
++EXPORT_SYMBOL(kp_set_mode);
++
++/**
++ * kp_active_mode - Get the currently active profile mode
++ *
++ * This function returns a number from 0 to 3 depending on the active profile mode.
++ * The returned value can be used in conditions to disable/enable or tune kernel
++ * features according to the profile mode.
++ *
++ * Return:
++ * The currently active profile mode (0-3)
++ *
++ * Usage example:
++ *
++ * switch (kp_active_mode()) {
++ * case 1:
++ *     // Things to be done when battery profile is active
++ *     break;
++ * case 2:
++ *     // Things to be done when balanced profile is active
++ *     break;
++ * case 3:
++ *     // Things to be done when performance profile is active
++ *     break;
++ * default:
++ *     // Things to be done when kprofiles is disabled
++ *     break;
++ * }
++ */
++int kp_active_mode(void)
++{
++#ifdef CONFIG_AUTO_KPROFILES
++	if (!screen_on && auto_kp)
++		return 1;
++#endif
++
++	if (kp_override)
++		return kp_override_mode;
++
++	/*
++	 * May be called from atomic context (e.g. schedutil under rq->lock),
++	 * so never call the blocking notifier chain from here.
++	 */
++	return READ_ONCE(kp_mode) > 3 ? 0 : READ_ONCE(kp_mode);
++}
++EXPORT_SYMBOL(kp_active_mode);
++
++/**
++ * kp_trigger_mode_change_event - Trigger a mode change event
++ *
++ * This function triggers a mode change event by calling the blocking notifier
++ * chain for kp_mode_notifier. It informs all registered listeners about the
++ * change in the profile mode.
++ */
++static __always_inline void kp_trigger_mode_change_event(void)
++{
++	unsigned int current_mode = kp_active_mode();
++	blocking_notifier_call_chain(&kp_mode_notifier, KP_MODE_CHANGE,
++				     (void *)(uintptr_t)current_mode);
++}
++
++/**
++ * kp_notifier_register_client - Register a notifier client for profile mode changes
++ * @nb: The notifier block to register
++ *
++ * This function registers a notifier client to receive notifications about profile mode changes.
++ *
++ * Return:
++ * 0 on success, or an error code on failure.
++ */
++int kp_notifier_register_client(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_register(&kp_mode_notifier, nb);
++}
++EXPORT_SYMBOL(kp_notifier_register_client);
++
++/**
++ * kp_notifier_unregister_client - Unregister a notifier client for profile mode changes
++ * @nb: The notifier block to unregister
++ *
++ * This function unregisters a previously registered notifier client for profile mode changes.
++ *
++ * Return:
++ * 0 on success, or an error code on failure.
++ */
++int kp_notifier_unregister_client(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_unregister(&kp_mode_notifier, nb);
++}
++EXPORT_SYMBOL(kp_notifier_unregister_client);
++
++#ifdef CONFIG_AUTO_KPROFILES
++static inline int kp_display_notifier_callback(struct notifier_block *self,
++					       unsigned long event, void *data)
++{
++	struct kp_events *evdata = data;
++	unsigned int blank;
++
++	if (event != KP_EVENT_BLANK)
++		return 0;
++
++	if (evdata && evdata->data) {
++		blank = *(int *)(evdata->data);
++		switch (blank) {
++		case KP_BLANK_POWERDOWN:
++			if (!screen_on)
++				break;
++			screen_on = false;
++			kp_trigger_mode_change_event();
++			break;
++		case KP_BLANK_UNBLANK:
++			if (screen_on)
++				break;
++			screen_on = true;
++			kp_trigger_mode_change_event();
++			break;
++		default:
++			break;
++		}
++	}
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block kp_display_notifier_block = {
++	.notifier_call = kp_display_notifier_callback,
++};
++
++static inline int kp_register_display_notifier(void)
++{
++	int ret = 0;
++
++#ifdef CONFIG_AUTO_KPROFILES_MSM_DRM
++	ret = msm_drm_register_client(&kp_display_notifier_block);
++#elif defined(CONFIG_AUTO_KPROFILES_MI_DRM)
++	ret = mi_drm_register_client(&kp_display_notifier_block);
++#elif defined(CONFIG_AUTO_KPROFILES_FB)
++	ret = fb_register_client(&kp_display_notifier_block);
++#endif
++
++	return ret;
++}
++
++static inline void kp_unregister_display_notifier(void)
++{
++#ifdef CONFIG_AUTO_KPROFILES_MSM_DRM
++	msm_drm_unregister_client(&kp_display_notifier_block);
++#elif defined(CONFIG_AUTO_KPROFILES_MI_DRM)
++	mi_drm_unregister_client(&kp_display_notifier_block);
++#elif defined(CONFIG_AUTO_KPROFILES_FB)
++	fb_unregister_client(&kp_display_notifier_block);
++#endif
++}
++
++#else
++static inline int kp_register_display_notifier(void)
++{
++	return 0;
++}
++static inline void kp_unregister_display_notifier(void)
++{
++}
++#endif
++
++static inline ssize_t kp_mode_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", kp_mode);
++}
++
++static inline ssize_t kp_mode_store(struct kobject *kobj,
++				    struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	unsigned int new_mode;
++	int ret;
++
++	ret = kstrtouint(buf, 10, &new_mode);
++	if (ret)
++		return ret;
++
++	ret = __kp_set_mode(new_mode);
++	if (ret) {
++		kp_err("User changed mode is invalid, skipping mode change.\n");
++		return ret;
++	}
++
++	kp_trigger_mode_change_event();
++	return count;
++}
++
++static struct kobj_attribute kp_mode_attribute =
++	__ATTR(kp_mode, 0664, kp_mode_show, kp_mode_store);
++
++static struct attribute *kp_attrs[] = {
++	&kp_mode_attribute.attr,
++	NULL,
++};
++
++static struct attribute_group kp_attr_group = {
++	.attrs = kp_attrs,
++};
++
++static int __init kp_init(void)
++{
++	int ret = 0;
++
++	kp_kobj = kobject_create_and_add("kprofiles", kernel_kobj);
++	if (!kp_kobj) {
++		kp_err("Failed to create Kprofiles kobject\n");
++		return -ENOMEM;
++	}
++
++	ret = sysfs_create_group(kp_kobj, &kp_attr_group);
++	if (ret) {
++		kp_err("Failed to create sysfs attributes for Kprofiles\n");
++		kobject_put(kp_kobj);
++		return ret;
++	}
++
++	ret = kp_register_display_notifier();
++	if (ret) {
++		kp_err("Failed to register Kprofiles display notifier, err: %d\n",
++		       ret);
++		sysfs_remove_group(kp_kobj, &kp_attr_group);
++		kobject_put(kp_kobj);
++		return ret;
++	}
++
++	kp_info("Kprofiles " KPROFILES_VERSION
++		" loaded successfully. For further details, visit https://github.com/beakthoven/Kprofiles/blob/main/README.md\n");
++	kp_info("Copyright (C) 2021-2025 Dakkshesh <dakkshesh5@gmail.com>.\n");
++
++	return ret;
++}
++module_init(kp_init);
++
++static void __exit kp_exit(void)
++{
++	kp_unregister_display_notifier();
++	sysfs_remove_group(kp_kobj, &kp_attr_group);
++	kobject_put(kp_kobj);
++}
++module_exit(kp_exit);
++
++MODULE_LICENSE("GPL v2");
++MODULE_DESCRIPTION("KernelSpace Profiles");
++MODULE_AUTHOR("Dakkshesh <dakkshesh5@gmail.com>");
++MODULE_VERSION(KPROFILES_VERSION);
+diff --git a/drivers/misc/kprofiles/version.h b/drivers/misc/kprofiles/version.h
+new file mode 100644
+index 000000000..cf31d1bd9
+--- /dev/null
++++ b/drivers/misc/kprofiles/version.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (C) 2021-2023 Dakkshesh <dakkshesh5@gmail.com>.
++ */
++
++#ifndef KPROFILES_VERSION
++#define KPROFILES_VERSION "6.0.0"
++#endif
+diff --git a/include/linux/kprofiles.h b/include/linux/kprofiles.h
+new file mode 100644
+index 000000000..a187f7846
+--- /dev/null
++++ b/include/linux/kprofiles.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Kprofiles in-kernel API.
++ *
++ * Copyright (C) 2021-2025 Dakkshesh <dakkshesh5@gmail.com>
++ */
++#ifndef _LINUX_KPROFILES_H
++#define _LINUX_KPROFILES_H
++
++#include <linux/notifier.h>
++
++enum kp_mode {
++	KP_MODE_DISABLED = 0,
++	KP_MODE_BATTERY = 1,
++	KP_MODE_BALANCED = 2,
++	KP_MODE_PERFORMANCE = 3,
++};
++
++#ifdef CONFIG_KPROFILES
++extern unsigned int KP_MODE_CHANGE;
++int kp_active_mode(void);
++void kp_set_mode(unsigned int level);
++void kp_set_mode_rollback(unsigned int level, unsigned int duration_ms);
++int kp_notifier_register_client(struct notifier_block *nb);
++int kp_notifier_unregister_client(struct notifier_block *nb);
++#else
++static inline int kp_active_mode(void) { return KP_MODE_DISABLED; }
++static inline void kp_set_mode(unsigned int level) { }
++static inline void kp_set_mode_rollback(unsigned int level,
++					unsigned int duration_ms) { }
++static inline int kp_notifier_register_client(struct notifier_block *nb)
++{ return 0; }
++static inline int kp_notifier_unregister_client(struct notifier_block *nb)
++{ return 0; }
++#endif
++
++#endif /* _LINUX_KPROFILES_H */
+-- 
+2.43.0
+
