@@ -1,0 +1,406 @@
+From 0cd57b0655e6b7cfcc7bf1925c021b8e895567a6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 19:13:47 +0000
+Subject: [PATCH 39/40] power: mtk_battery: Add /sys/kernel/battery_monitor
+
+Track where the battery went since it was last unplugged: time and UI
+SoC drop with the screen on and off, the drain rate of each (%/h), the
+share of screen-off time spent in deep sleep, and deep sleep since boot.
+
+Accounting runs only on screen (fb) and charger events and on reads, so
+nothing polls or wakes the device. Counting starts 90 s after boot, once
+the fuel gauge has settled, and restarts on every unplug or on a write
+to reset.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../power/supply/mediatek/battery/Makefile    |   2 +-
+ .../mediatek/battery/mtk_battery_core.c       |   2 +
+ .../mediatek/battery/mtk_battery_internal.h   |   3 +
+ .../mediatek/battery/mtk_battery_monitor.c    | 337 ++++++++++++++++++
+ 4 files changed, 343 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/power/supply/mediatek/battery/mtk_battery_monitor.c
+
+diff --git a/drivers/power/supply/mediatek/battery/Makefile b/drivers/power/supply/mediatek/battery/Makefile
+index 39cfa2572..f92eb4e2d 100644
+--- a/drivers/power/supply/mediatek/battery/Makefile
++++ b/drivers/power/supply/mediatek/battery/Makefile
+@@ -21,5 +21,5 @@ subdir-ccflags-y += -Werror -I$(srctree)/drivers/misc/mediatek/pmic/include
+ subdir-ccflags-y += -Werror -I$(srctree)/drivers/power/supply/mediatek/misc
+ 
+ ifeq ($(CONFIG_MTK_GAUGE_VERSION),30)
+-	obj-y += mtk_battery.o mtk_power_misc.o mtk_gauge_coulomb_service.o mtk_gauge_class.o mtk_battery_recovery.o mtk_battery_core.o
++	obj-y += mtk_battery.o mtk_power_misc.o mtk_gauge_coulomb_service.o mtk_gauge_class.o mtk_battery_recovery.o mtk_battery_core.o mtk_battery_monitor.o
+ endif
+diff --git a/drivers/power/supply/mediatek/battery/mtk_battery_core.c b/drivers/power/supply/mediatek/battery/mtk_battery_core.c
+index 6353d9ffc..846eed5c9 100644
+--- a/drivers/power/supply/mediatek/battery/mtk_battery_core.c
++++ b/drivers/power/supply/mediatek/battery/mtk_battery_core.c
+@@ -2001,6 +2001,8 @@ void fg_charger_in_handler(void)
+ 	}
+ 
+ 	chr_type = current_chr_type;
++
++	batmon_charger_event((int)current_chr_type > (int)CHARGER_UNKNOWN);
+ }
+ 
+ /* ============================================================ */
+diff --git a/drivers/power/supply/mediatek/battery/mtk_battery_internal.h b/drivers/power/supply/mediatek/battery/mtk_battery_internal.h
+index 4139cdffe..1b47096d6 100644
+--- a/drivers/power/supply/mediatek/battery/mtk_battery_internal.h
++++ b/drivers/power/supply/mediatek/battery/mtk_battery_internal.h
+@@ -983,4 +983,7 @@ int reg_VBATON_UNDET(void (*callback)(void));
+ 
+ /*Get batt resistance */
+ extern int battery_get_bat_resistance_id(void);
++/* mtk_battery_monitor.c */
++extern void batmon_charger_event(bool plugged);
++
+ #endif /* __MTK_BATTERY_INTF_H__ */
+diff --git a/drivers/power/supply/mediatek/battery/mtk_battery_monitor.c b/drivers/power/supply/mediatek/battery/mtk_battery_monitor.c
+new file mode 100644
+index 000000000..5f6c5aff8
+--- /dev/null
++++ b/drivers/power/supply/mediatek/battery/mtk_battery_monitor.c
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Battery monitor: where the battery went since it was last unplugged.
++ *
++ * Splits the time and the UI SoC drop between screen on and screen off,
++ * and measures deep sleep (time suspended) while the screen was off.
++ * Accounting happens on screen and charger events and whenever a node is
++ * read, so nothing runs in the background and nothing wakes the device.
++ *
++ * /sys/kernel/battery_monitor:
++ *   status              human readable summary
++ *   screen_on_time      seconds, since unplug
++ *   screen_off_time     seconds, since unplug
++ *   screen_on_drain     % lost with the screen on
++ *   screen_off_drain    % lost with the screen off
++ *   screen_on_rate      %/hour with the screen on
++ *   screen_off_rate     %/hour with the screen off
++ *   deep_sleep          % of screen-off time spent suspended
++ *   deep_sleep_boot     % of the time since boot spent suspended
++ *   reset               write 1 to start counting again
++ */
++
++#define pr_fmt(fmt) "battery_monitor: " fmt
++
++#include <linux/fb.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/kobject.h>
++#include <linux/math64.h>
++#include <linux/mutex.h>
++#include <linux/sysfs.h>
++#include <linux/timekeeping.h>
++#include <linux/workqueue.h>
++
++#include <mt-plat/v1/charger_type.h>
++#include <mt-plat/v1/mtk_battery.h>
++
++/* Also declared in mtk_battery_internal.h for the gauge core. */
++void batmon_charger_event(bool plugged);
++
++static DEFINE_MUTEX(batmon_lock);
++
++static bool batmon_ready;
++static bool batmon_plugged;
++static bool batmon_screen_on = true;
++static bool batmon_session;		/* counting since an unplug */
++
++static u64 last_boot_ns, last_mono_ns;
++static int last_soc;
++
++static u64 session_start_ns;
++static int session_start_soc;
++static u64 on_ns, off_ns, off_awake_ns;
++static int on_drop, off_drop;
++
++static void batmon_account_locked(void)
++{
++	u64 now_boot = ktime_get_boottime_ns();
++	u64 now_mono = ktime_get_ns();
++	int soc = battery_get_uisoc();
++	int drop = last_soc - soc;
++
++	if (!batmon_ready)
++		return;
++
++	if (batmon_session && !batmon_plugged) {
++		u64 db = now_boot - last_boot_ns;
++		u64 dm = now_mono - last_mono_ns;
++
++		/* A gauge correction upwards is not "charge gained". */
++		if (drop < 0)
++			drop = 0;
++
++		if (batmon_screen_on) {
++			on_ns += db;
++			on_drop += drop;
++		} else {
++			off_ns += db;
++			off_awake_ns += min(dm, db);
++			off_drop += drop;
++		}
++	}
++
++	last_boot_ns = now_boot;
++	last_mono_ns = now_mono;
++	last_soc = soc;
++}
++
++static void batmon_reset_locked(void)
++{
++	batmon_account_locked();
++	on_ns = off_ns = off_awake_ns = 0;
++	on_drop = off_drop = 0;
++	session_start_ns = last_boot_ns;
++	session_start_soc = last_soc;
++	batmon_session = !batmon_plugged;
++}
++
++/* Called from the charger detection work (process context). */
++void batmon_charger_event(bool plugged)
++{
++	mutex_lock(&batmon_lock);
++	batmon_account_locked();
++	if (batmon_ready && plugged != batmon_plugged) {
++		batmon_plugged = plugged;
++		if (!plugged)
++			batmon_reset_locked();
++		else
++			batmon_session = false;
++	} else {
++		batmon_plugged = plugged;
++	}
++	mutex_unlock(&batmon_lock);
++}
++
++static int batmon_fb_notify(struct notifier_block *nb,
++			    unsigned long event, void *data)
++{
++	struct fb_event *evdata = data;
++	bool on;
++
++	if (event != FB_EVENT_BLANK || !evdata || !evdata->data)
++		return NOTIFY_OK;
++
++	switch (*(int *)evdata->data) {
++	case FB_BLANK_UNBLANK:
++		on = true;
++		break;
++	case FB_BLANK_POWERDOWN:
++		on = false;
++		break;
++	default:
++		return NOTIFY_OK;
++	}
++
++	mutex_lock(&batmon_lock);
++	if (on != batmon_screen_on) {
++		batmon_account_locked();
++		batmon_screen_on = on;
++	}
++	mutex_unlock(&batmon_lock);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block batmon_fb_nb = {
++	.notifier_call = batmon_fb_notify,
++};
++
++/* Start once the fuel gauge has settled after boot. */
++static void batmon_start_fn(struct work_struct *work)
++{
++	enum charger_type type = mt_get_charger_type();
++
++	mutex_lock(&batmon_lock);
++	batmon_plugged = (int)type > (int)CHARGER_UNKNOWN;
++	batmon_ready = true;
++	batmon_reset_locked();
++	mutex_unlock(&batmon_lock);
++}
++static DECLARE_DELAYED_WORK(batmon_start_work, batmon_start_fn);
++
++/* x10 fixed point: %/hour with one decimal */
++static unsigned int batmon_rate_x10(int drop, u64 ns)
++{
++	if (ns < 60ULL * NSEC_PER_SEC)
++		return 0;
++	return (unsigned int)div64_u64((u64)drop * 36000ULL * NSEC_PER_SEC,
++				       ns);
++}
++
++static unsigned int batmon_pct(u64 part, u64 total)
++{
++	if (!total)
++		return 0;
++	return (unsigned int)div64_u64(part * 100, total);
++}
++
++static unsigned int batmon_deep_sleep(void)
++{
++	return batmon_pct(off_ns - min(off_awake_ns, off_ns), off_ns);
++}
++
++static unsigned int batmon_deep_sleep_boot(void)
++{
++	u64 boot = ktime_get_boottime_ns();
++	u64 mono = ktime_get_ns();
++
++	return batmon_pct(boot > mono ? boot - mono : 0, boot);
++}
++
++static unsigned int ns_to_s(u64 ns)
++{
++	return (unsigned int)div64_u64(ns, NSEC_PER_SEC);
++}
++
++#define BATMON_RO(_name, _fmt, _expr)					\
++static ssize_t _name##_show(struct kobject *kobj,			\
++			    struct kobj_attribute *attr, char *buf)	\
++{									\
++	ssize_t len;							\
++									\
++	mutex_lock(&batmon_lock);					\
++	batmon_account_locked();					\
++	len = scnprintf(buf, PAGE_SIZE, _fmt, _expr);			\
++	mutex_unlock(&batmon_lock);					\
++	return len;							\
++}									\
++static struct kobj_attribute _name##_attr = __ATTR_RO(_name)
++
++BATMON_RO(screen_on_time, "%u\n", ns_to_s(on_ns));
++BATMON_RO(screen_off_time, "%u\n", ns_to_s(off_ns));
++BATMON_RO(screen_on_drain, "%d\n", on_drop);
++BATMON_RO(screen_off_drain, "%d\n", off_drop);
++BATMON_RO(deep_sleep, "%u\n", batmon_deep_sleep());
++BATMON_RO(deep_sleep_boot, "%u\n", batmon_deep_sleep_boot());
++
++static ssize_t screen_on_rate_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	unsigned int r;
++
++	mutex_lock(&batmon_lock);
++	batmon_account_locked();
++	r = batmon_rate_x10(on_drop, on_ns);
++	mutex_unlock(&batmon_lock);
++	return scnprintf(buf, PAGE_SIZE, "%u.%u\n", r / 10, r % 10);
++}
++static struct kobj_attribute screen_on_rate_attr = __ATTR_RO(screen_on_rate);
++
++static ssize_t screen_off_rate_show(struct kobject *kobj,
++				    struct kobj_attribute *attr, char *buf)
++{
++	unsigned int r;
++
++	mutex_lock(&batmon_lock);
++	batmon_account_locked();
++	r = batmon_rate_x10(off_drop, off_ns);
++	mutex_unlock(&batmon_lock);
++	return scnprintf(buf, PAGE_SIZE, "%u.%u\n", r / 10, r % 10);
++}
++static struct kobj_attribute screen_off_rate_attr =
++	__ATTR_RO(screen_off_rate);
++
++static ssize_t reset_store(struct kobject *kobj, struct kobj_attribute *attr,
++			   const char *buf, size_t count)
++{
++	bool val;
++
++	if (kstrtobool(buf, &val))
++		return -EINVAL;
++	if (val) {
++		mutex_lock(&batmon_lock);
++		if (batmon_ready)
++			batmon_reset_locked();
++		mutex_unlock(&batmon_lock);
++	}
++	return count;
++}
++static struct kobj_attribute reset_attr = __ATTR_WO(reset);
++
++static ssize_t status_show(struct kobject *kobj,
++			   struct kobj_attribute *attr, char *buf)
++{
++	unsigned int total, on_s, off_s, on_r, off_r;
++	ssize_t len;
++
++	mutex_lock(&batmon_lock);
++	batmon_account_locked();
++
++	if (!batmon_ready) {
++		mutex_unlock(&batmon_lock);
++		return scnprintf(buf, PAGE_SIZE, "starting\n");
++	}
++	if (batmon_plugged) {
++		mutex_unlock(&batmon_lock);
++		return scnprintf(buf, PAGE_SIZE,
++			"charger connected: counting starts when unplugged\n"
++			"deep sleep since boot: %u%%\n",
++			batmon_deep_sleep_boot());
++	}
++
++	total = ns_to_s(last_boot_ns - session_start_ns);
++	on_s = ns_to_s(on_ns);
++	off_s = ns_to_s(off_ns);
++	on_r = batmon_rate_x10(on_drop, on_ns);
++	off_r = batmon_rate_x10(off_drop, off_ns);
++
++	len = scnprintf(buf, PAGE_SIZE,
++		"since unplug: %uh%02um, %d%% -> %d%%\n"
++		"screen on:  %uh%02um, -%d%% (%u.%u%%/h)\n"
++		"screen off: %uh%02um, -%d%% (%u.%u%%/h), deep sleep %u%%\n"
++		"deep sleep since boot: %u%%\n",
++		total / 3600, (total / 60) % 60, session_start_soc, last_soc,
++		on_s / 3600, (on_s / 60) % 60, on_drop, on_r / 10, on_r % 10,
++		off_s / 3600, (off_s / 60) % 60, off_drop, off_r / 10,
++		off_r % 10, batmon_deep_sleep(),
++		batmon_deep_sleep_boot());
++	mutex_unlock(&batmon_lock);
++	return len;
++}
++static struct kobj_attribute status_attr = __ATTR_RO(status);
++
++static struct attribute *batmon_attrs[] = {
++	&status_attr.attr,
++	&screen_on_time_attr.attr,
++	&screen_off_time_attr.attr,
++	&screen_on_drain_attr.attr,
++	&screen_off_drain_attr.attr,
++	&screen_on_rate_attr.attr,
++	&screen_off_rate_attr.attr,
++	&deep_sleep_attr.attr,
++	&deep_sleep_boot_attr.attr,
++	&reset_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group batmon_group = {
++	.attrs = batmon_attrs,
++};
++
++static int __init battery_monitor_init(void)
++{
++	struct kobject *kobj;
++
++	kobj = kobject_create_and_add("battery_monitor", kernel_kobj);
++	if (!kobj)
++		return -ENOMEM;
++	if (sysfs_create_group(kobj, &batmon_group)) {
++		kobject_put(kobj);
++		return -ENOMEM;
++	}
++
++	fb_register_client(&batmon_fb_nb);
++	schedule_delayed_work(&batmon_start_work, 90 * HZ);
++	return 0;
++}
++late_initcall(battery_monitor_init);
+-- 
+2.43.0
+

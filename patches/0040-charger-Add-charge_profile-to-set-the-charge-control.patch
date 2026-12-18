@@ -1,0 +1,128 @@
+From adccfd8cc86518c9f2a33b92c84f1be804137f03 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 19:14:23 +0000
+Subject: [PATCH 40/40] charger: Add charge_profile to set the charge control
+ in one step
+
+/sys/kernel/battery_protection/charge_profile selects a preset for all
+charge control knobs:
+
+  health  stop at 80 % (resume at 75 %), 10 W, thermal guard 40 C
+  normal  the defaults: no limit, 18 W, no extra thermal guard
+  fast    no limit, 18 W, 900 mA on USB data ports, guard at 48 C
+
+Spanish aliases (salud, normal, rapida) are accepted. Reading it marks
+the active profile in brackets, or "custom" after a manual change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../supply/mediatek/charger/mtk_charger.c     | 85 +++++++++++++++++++
+ 1 file changed, 85 insertions(+)
+
+diff --git a/drivers/power/supply/mediatek/charger/mtk_charger.c b/drivers/power/supply/mediatek/charger/mtk_charger.c
+index 00a8d351e..c10510087 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_charger.c
++++ b/drivers/power/supply/mediatek/charger/mtk_charger.c
+@@ -3746,6 +3746,90 @@ static ssize_t battery_temp_show(struct kobject *kobj,
+ 			 pinfo ? pinfo->battery_temp : 0);
+ }
+ 
++/*
++ * charge_profile: set every charge control knob at once.
++ *   health  stop at 80 % (resume 75 %), 10 W, thermal guard 40 C
++ *   normal  defaults: no limit, 18 W, no extra thermal guard
++ *   fast    no limit, 18 W, 900 mA on USB data ports, guard at 48 C
++ * Reads back "custom" once a knob was changed by hand.
++ */
++struct chg_ctl_profile {
++	const char *name;
++	const char *alias;
++	int limit, resume, watt, tguard, tlimit, tresume, fast_usb;
++};
++
++static const struct chg_ctl_profile chg_ctl_profiles[] = {
++	{ "health", "salud",  80, 75, 10,               1, 40, 37, 0 },
++	{ "normal", "normal", 100, 0, CHG_CTL_WATT_MAX, 0, 45, 0,  0 },
++	{ "fast",   "rapida", 100, 0, CHG_CTL_WATT_MAX, 1, 48, 45, 1 },
++};
++
++static bool chg_ctl_profile_active(const struct chg_ctl_profile *p)
++{
++	return chg_ctl_limit == p->limit &&
++	       chg_ctl_resume == p->resume &&
++	       chg_ctl_watt == p->watt &&
++	       chg_ctl_thermal_guard == p->tguard &&
++	       chg_ctl_temp_limit == p->tlimit &&
++	       chg_ctl_temp_resume == p->tresume &&
++	       chg_ctl_fast_usb == p->fast_usb;
++}
++
++static ssize_t charge_profile_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	ssize_t len = 0;
++	bool found = false;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(chg_ctl_profiles); i++) {
++		const struct chg_ctl_profile *p = &chg_ctl_profiles[i];
++
++		if (chg_ctl_profile_active(p)) {
++			found = true;
++			len += scnprintf(buf + len, PAGE_SIZE - len, "[%s] ",
++					 p->name);
++		} else {
++			len += scnprintf(buf + len, PAGE_SIZE - len, "%s ",
++					 p->name);
++		}
++	}
++	len += scnprintf(buf + len, PAGE_SIZE - len, "%s\n",
++			 found ? "custom" : "[custom]");
++	return len;
++}
++
++static ssize_t charge_profile_store(struct kobject *kobj,
++				    struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	const struct chg_ctl_profile *p = NULL;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(chg_ctl_profiles); i++) {
++		if (sysfs_streq(buf, chg_ctl_profiles[i].name) ||
++		    sysfs_streq(buf, chg_ctl_profiles[i].alias)) {
++			p = &chg_ctl_profiles[i];
++			break;
++		}
++	}
++	if (!p)
++		return -EINVAL;
++
++	WRITE_ONCE(chg_ctl_resume, p->resume);
++	WRITE_ONCE(chg_ctl_temp_resume, p->tresume);
++	chg_ctl_temp_limit = p->tlimit;
++	chg_ctl_thermal_guard = p->tguard;
++	WRITE_ONCE(chg_ctl_fast_usb, p->fast_usb);
++	WRITE_ONCE(chg_ctl_watt, p->watt);
++	/* Last: clears a stale limit stop and kicks the charger thread. */
++	mtk_chg_ctl_limit_set(p->limit);
++	chr_err("chg_ctl: profile %s\n", p->name);
++	return count;
++}
++
++static struct kobj_attribute chg_ctl_profile_attr = __ATTR_RW(charge_profile);
+ static struct kobj_attribute chg_ctl_bypass_attr = __ATTR_RW(bypass_mode);
+ static struct kobj_attribute chg_ctl_limit_attr = __ATTR_RW(charge_limit);
+ static struct kobj_attribute chg_ctl_resume_attr = __ATTR_RW(charge_resume);
+@@ -3758,6 +3842,7 @@ static struct kobj_attribute chg_ctl_soc_attr = __ATTR_RO(battery_soc);
+ static struct kobj_attribute chg_ctl_temp_attr = __ATTR_RO(battery_temp);
+ 
+ static struct attribute *chg_ctl_attrs[] = {
++	&chg_ctl_profile_attr.attr,
+ 	&chg_ctl_bypass_attr.attr,
+ 	&chg_ctl_limit_attr.attr,
+ 	&chg_ctl_resume_attr.attr,
+-- 
+2.43.0
+

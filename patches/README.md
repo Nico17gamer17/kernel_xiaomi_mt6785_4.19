@@ -49,6 +49,9 @@ compila `Image.gz-dtb` + módulos.
 | **0035** ⚠️ | Overclock: rellena también `vsyncFPS` en `MTKFB_GET_DISPLAY_IF_INFORMATION` (stock lo deja a 0, que el compositor toma como 60 Hz) |
 | **0036** ⚠️ | Overclock: **la clave**. El compositor de MediaTek solo lee sus modos de pantalla (`GET_MULTI_CONFIGS`) si el kernel anuncia `DISP_FEATURE_DYNFPS`; si no, usa 60 Hz. Con el overclock activo se anuncia y se responde con un único modo al refresco real |
 | **0037** | GPU: interfaz estándar `/sys/kernel/gpu` (modelo, carga, reloj, tabla, mín/máx en MHz), enlace con Kprofiles (batería limita la GPU, rendimiento sube el mínimo) y boost al tocar la pantalla |
+| **0038** | Batería: tope de CPU en modo batería de Kprofiles (`/sys/kernel/cpu_saver`); con la pantalla apagada se activa solo |
+| **0039** | Batería: monitor de consumo `/sys/kernel/battery_monitor` (gasto con pantalla encendida/apagada, %/h, deep sleep) |
+| **0040** | Carga: perfiles `charge_profile` (salud / normal / rápida) en `/sys/kernel/battery_protection` |
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
@@ -226,6 +229,68 @@ Por debajo del 20 % siempre carga. Con `charge_resume` muy por debajo del
 límite el móvil se queda más tiempo enchufado sin cargar; es normal.
 Los valores no se guardan al reiniciar: ponlos en un script de arranque
 (p.ej. `service.sh` de un módulo de KernelSU).
+
+### Perfiles de carga (parche 0040)
+
+```
+echo salud  > /sys/kernel/battery_protection/charge_profile
+echo normal > /sys/kernel/battery_protection/charge_profile
+echo rapida > /sys/kernel/battery_protection/charge_profile
+cat /sys/kernel/battery_protection/charge_profile   # p.ej. health [normal] fast custom
+```
+
+| Perfil | Límite | Reanuda | Potencia | Guardia térmica | USB de PC |
+|---|---|---|---|---|---|
+| `salud` / `health` | 80 % | 75 % | 10 W | sí, 40 °C (sigue a 37 °C) | 500 mA |
+| `normal` | sin límite | — | 18 W | no (solo las del sistema) | 500 mA |
+| `rapida` / `fast` | sin límite | — | 18 W | sí, 48 °C (sigue a 45 °C) | 900 mA |
+
+En el cargador de pared, `rapida` carga igual de rápido que `normal`: el
+máximo de este móvil ya son 18 W. Solo cambia en un puerto USB de PC
+(900 mA en vez de 500 mA), y además añade una guardia térmica. Si después
+cambias un valor a mano, se lee `[custom]`.
+
+## Ahorro de batería
+
+### Tope de CPU en modo batería (parche 0038)
+
+Cuando Kprofiles está en modo batería, los núcleos quedan limitados. Ese
+modo se activa solo al apagar la pantalla, y también si lo eliges tú
+(`echo 1 > /sys/kernel/kprofiles/kp_mode`). En los demás modos
+no hay tope.
+
+```
+cat /sys/kernel/cpu_saver/status
+echo 1500 > /sys/kernel/cpu_saver/little_max   # A55, MHz (0 = sin tope)
+echo 1400 > /sys/kernel/cpu_saver/big_max      # A76, MHz (0 = sin tope)
+echo 0 > /sys/kernel/cpu_saver/enabled         # desactivar
+```
+
+Con la pantalla apagada ahorra en las sincronizaciones y la música en
+segundo plano. Si eliges el modo batería con la pantalla encendida, la
+interfaz irá algo más lenta. El modo batería también limita la GPU
+(parche 0037).
+
+### Monitor de consumo (parche 0039)
+
+```
+cat /sys/kernel/battery_monitor/status
+```
+```
+since unplug: 5h10m, 100% -> 71%
+screen on:  1h32m, -21% (13.6%/h)
+screen off: 3h38m, -8% (2.2%/h), deep sleep 94%
+deep sleep since boot: 81%
+```
+
+Cuenta desde la última vez que desenchufaste: con la pantalla encendida y
+con la pantalla apagada, cuánto se gastó y a qué ritmo. "deep sleep" es
+el porcentaje del tiempo con la pantalla apagada en que el móvil estuvo
+dormido de verdad. Si baja de ~85 % y el gasto en reposo supera ~1,5 %/h,
+algo lo está despertando (míralo con el wakelock blocker). Hay nodos
+sueltos (`screen_on_rate`, `screen_off_rate`, `deep_sleep`…) para scripts
+o widgets. `echo 1 > reset` empieza de cero. No consume nada: solo
+cuenta al encender/apagar la pantalla, al enchufar y al leer.
 
 ## Overclock de pantalla (parche 0031) ⚠️
 

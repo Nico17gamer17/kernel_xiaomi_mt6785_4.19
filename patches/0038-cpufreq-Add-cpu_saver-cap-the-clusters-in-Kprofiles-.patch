@@ -1,0 +1,300 @@
+From 8e5fe44c212c88f38f82169445ab09e69f43d5e0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 19:12:21 +0000
+Subject: [PATCH 38/40] cpufreq: Add cpu_saver, cap the clusters in Kprofiles
+ battery mode
+
+While Kprofiles is in battery mode (selected by hand, or automatically
+with the screen off), cap each cluster through a frequency QoS max
+request: 1500 MHz for the Cortex-A55 cluster and 1400 MHz for the
+Cortex-A76 cluster by default, snapped down to a real OPP. The request
+is lifted in every other mode.
+
+Controls in /sys/kernel/cpu_saver: enabled, little_max, big_max (MHz,
+0 = no cap) and status.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/cpufreq/Makefile    |   1 +
+ drivers/cpufreq/cpu_saver.c | 256 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 257 insertions(+)
+ create mode 100644 drivers/cpufreq/cpu_saver.c
+
+diff --git a/drivers/cpufreq/Makefile b/drivers/cpufreq/Makefile
+index 37ca32406..db024f76c 100644
+--- a/drivers/cpufreq/Makefile
++++ b/drivers/cpufreq/Makefile
+@@ -7,6 +7,7 @@ obj-$(CONFIG_CPU_FREQ_STAT)             += cpufreq_stats.o
+ 
+ # CPUfreq times
+ obj-$(CONFIG_CPU_FREQ_TIMES)		+= cpufreq_times.o
++obj-$(CONFIG_KPROFILES)		+= cpu_saver.o
+ 
+ # CPUfreq mtk
+ ifdef CONFIG_CPU_FREQ_MTK
+diff --git a/drivers/cpufreq/cpu_saver.c b/drivers/cpufreq/cpu_saver.c
+new file mode 100644
+index 000000000..78f527178
+--- /dev/null
++++ b/drivers/cpufreq/cpu_saver.c
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * CPU saver: cap the CPU clusters while Kprofiles is in battery mode.
++ *
++ * Kprofiles switches to battery mode on its own when the screen turns off
++ * (CONFIG_AUTO_KPROFILES), and the user can also select it by hand. While
++ * it is active, a frequency QoS max request caps each cluster to a
++ * configurable clock; in every other mode the request is lifted.
++ *
++ * /sys/kernel/cpu_saver:
++ *   enabled     1/0
++ *   little_max  MHz cap for the Cortex-A55 cluster (0 = no cap)
++ *   big_max     MHz cap for the Cortex-A76 cluster (0 = no cap)
++ *   status      current state
++ *
++ * Caps are snapped down to a real OPP of the cluster.
++ */
++
++#define pr_fmt(fmt) "cpu_saver: " fmt
++
++#include <linux/cpufreq.h>
++#include <linux/cpumask.h>
++#include <linux/init.h>
++#include <linux/kobject.h>
++#include <linux/kprofiles.h>
++#include <linux/mutex.h>
++#include <linux/pm_qos.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
++
++#define CPU_SAVER_MAX_POLICIES	4
++
++struct cpu_saver_policy {
++	struct cpufreq_policy *policy;
++	struct freq_qos_request req;
++	bool big;
++	unsigned int applied_khz;
++};
++
++static DEFINE_MUTEX(cpu_saver_lock);
++static struct cpu_saver_policy saver_pol[CPU_SAVER_MAX_POLICIES];
++static int nr_saver_pol;
++
++static bool saver_enabled = true;
++static unsigned int little_max_khz = 1500000;
++static unsigned int big_max_khz = 1400000;
++static int saver_mode;
++
++/* Highest OPP of the policy that is <= khz (or the lowest OPP). */
++static unsigned int cpu_saver_snap(struct cpufreq_policy *policy,
++				   unsigned int khz)
++{
++	struct cpufreq_frequency_table *pos;
++	unsigned int best = 0, lowest = UINT_MAX;
++
++	if (!policy->freq_table)
++		return khz;
++
++	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
++		if (pos->frequency < lowest)
++			lowest = pos->frequency;
++		if (pos->frequency <= khz && pos->frequency > best)
++			best = pos->frequency;
++	}
++	return best ? best : lowest;
++}
++
++static void cpu_saver_apply_locked(void)
++{
++	bool active = saver_enabled && saver_mode == KP_MODE_BATTERY;
++	int i;
++
++	for (i = 0; i < nr_saver_pol; i++) {
++		struct cpu_saver_policy *sp = &saver_pol[i];
++		unsigned int cap = sp->big ? big_max_khz : little_max_khz;
++		unsigned int val = FREQ_QOS_MAX_DEFAULT_VALUE;
++
++		if (active && cap)
++			val = cpu_saver_snap(sp->policy, cap);
++		if (val == sp->applied_khz)
++			continue;
++		if (freq_qos_update_request(&sp->req, val) >= 0)
++			sp->applied_khz = val;
++	}
++}
++
++static void cpu_saver_apply(void)
++{
++	mutex_lock(&cpu_saver_lock);
++	cpu_saver_apply_locked();
++	mutex_unlock(&cpu_saver_lock);
++}
++
++static int cpu_saver_kp_notify(struct notifier_block *nb,
++			       unsigned long action, void *data)
++{
++#ifdef CONFIG_KPROFILES
++	if (action != KP_MODE_CHANGE)
++		return NOTIFY_OK;
++
++	mutex_lock(&cpu_saver_lock);
++	saver_mode = (int)(uintptr_t)data;
++	cpu_saver_apply_locked();
++	mutex_unlock(&cpu_saver_lock);
++#endif
++	return NOTIFY_OK;
++}
++
++static struct notifier_block cpu_saver_kp_nb = {
++	.notifier_call = cpu_saver_kp_notify,
++};
++
++static ssize_t enabled_show(struct kobject *kobj,
++			    struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", saver_enabled);
++}
++
++static ssize_t enabled_store(struct kobject *kobj,
++			     struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	bool val;
++
++	if (kstrtobool(buf, &val))
++		return -EINVAL;
++	mutex_lock(&cpu_saver_lock);
++	saver_enabled = val;
++	cpu_saver_apply_locked();
++	mutex_unlock(&cpu_saver_lock);
++	return count;
++}
++
++#define CPU_SAVER_MHZ(_name, _var)					\
++static ssize_t _name##_show(struct kobject *kobj,			\
++			    struct kobj_attribute *attr, char *buf)	\
++{									\
++	return scnprintf(buf, PAGE_SIZE, "%u\n", _var / 1000);		\
++}									\
++static ssize_t _name##_store(struct kobject *kobj,			\
++			     struct kobj_attribute *attr,		\
++			     const char *buf, size_t count)		\
++{									\
++	unsigned int mhz;						\
++									\
++	if (kstrtouint(buf, 0, &mhz) || mhz > 4000)			\
++		return -EINVAL;						\
++	mutex_lock(&cpu_saver_lock);					\
++	_var = mhz * 1000;						\
++	cpu_saver_apply_locked();					\
++	mutex_unlock(&cpu_saver_lock);					\
++	return count;							\
++}
++
++CPU_SAVER_MHZ(little_max, little_max_khz)
++CPU_SAVER_MHZ(big_max, big_max_khz)
++
++static ssize_t status_show(struct kobject *kobj,
++			   struct kobj_attribute *attr, char *buf)
++{
++	ssize_t len;
++	int i;
++
++	mutex_lock(&cpu_saver_lock);
++	len = scnprintf(buf, PAGE_SIZE, "%s, kprofiles mode %d (%s)\n",
++			saver_enabled ? "enabled" : "disabled", saver_mode,
++			saver_mode == KP_MODE_BATTERY ? "battery: capped" :
++							 "not capped");
++	for (i = 0; i < nr_saver_pol; i++) {
++		struct cpu_saver_policy *sp = &saver_pol[i];
++
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++				 "cpu%u-%u (%s): max %u MHz",
++				 cpumask_first(sp->policy->related_cpus),
++				 cpumask_last(sp->policy->related_cpus),
++				 sp->big ? "big" : "little",
++				 sp->policy->max / 1000);
++		if (sp->applied_khz != FREQ_QOS_MAX_DEFAULT_VALUE)
++			len += scnprintf(buf + len, PAGE_SIZE - len,
++					 ", cap %u MHz",
++					 sp->applied_khz / 1000);
++		len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
++	}
++	mutex_unlock(&cpu_saver_lock);
++	return len;
++}
++
++static struct kobj_attribute enabled_attr = __ATTR_RW(enabled);
++static struct kobj_attribute little_max_attr = __ATTR_RW(little_max);
++static struct kobj_attribute big_max_attr = __ATTR_RW(big_max);
++static struct kobj_attribute status_attr = __ATTR_RO(status);
++
++static struct attribute *cpu_saver_attrs[] = {
++	&enabled_attr.attr,
++	&little_max_attr.attr,
++	&big_max_attr.attr,
++	&status_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group cpu_saver_group = {
++	.attrs = cpu_saver_attrs,
++};
++
++static int __init cpu_saver_init(void)
++{
++	struct kobject *kobj;
++	unsigned int cpu;
++
++	for_each_possible_cpu(cpu) {
++		struct cpufreq_policy *policy;
++		struct cpu_saver_policy *sp;
++
++		if (nr_saver_pol >= CPU_SAVER_MAX_POLICIES)
++			break;
++
++		policy = cpufreq_cpu_get(cpu);
++		if (!policy)
++			continue;
++		/* One request per policy, from its first CPU. */
++		if (cpumask_first(policy->related_cpus) != cpu) {
++			cpufreq_cpu_put(policy);
++			continue;
++		}
++
++		sp = &saver_pol[nr_saver_pol];
++		sp->policy = policy;	/* keep the reference */
++		/* The cluster without CPU 0 is the big one on this SoC. */
++		sp->big = !cpumask_test_cpu(0, policy->related_cpus);
++		sp->applied_khz = FREQ_QOS_MAX_DEFAULT_VALUE;
++		if (freq_qos_add_request(&policy->constraints, &sp->req,
++					 FREQ_QOS_MAX,
++					 FREQ_QOS_MAX_DEFAULT_VALUE) < 0) {
++			cpufreq_cpu_put(policy);
++			continue;
++		}
++		nr_saver_pol++;
++	}
++
++	if (!nr_saver_pol) {
++		pr_err("no cpufreq policies\n");
++		return 0;
++	}
++
++	kobj = kobject_create_and_add("cpu_saver", kernel_kobj);
++	if (!kobj || sysfs_create_group(kobj, &cpu_saver_group))
++		pr_err("failed to create sysfs nodes\n");
++
++	saver_mode = kp_active_mode();
++	kp_notifier_register_client(&cpu_saver_kp_nb);
++	cpu_saver_apply();
++
++	pr_info("ready, %d clusters\n", nr_saver_pol);
++	return 0;
++}
++late_initcall(cpu_saver_init);
+-- 
+2.43.0
+
