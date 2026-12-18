@@ -1,0 +1,51 @@
+From 806e4404fa4e31f5bade5d82b0ab8b7c44539533 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 02:25:24 +0000
+Subject: [PATCH 29/29] begonia: Enable CAKE/PIE, extra TCP congestion
+ controls, conservative
+
+fq_codel becomes the default qdisc, CAKE and PIE are available through
+tc, westwood/htcp/hybla/vegas/veno/illinois/yeah/lp can be selected at
+runtime (bbr stays default), and the conservative governor is built.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index a564b3b95..a37fcafde 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -117,6 +117,20 @@ CONFIG_BFQ_GROUP_IOSCHED=y
+ CONFIG_TCP_CONG_BBR=y
+ CONFIG_NET_SCH_FQ_CODEL=y
+ CONFIG_NET_SCH_FQ=y
++# CAKE + PIE qdiscs (pick with tc); fq_codel as the default qdisc
++CONFIG_NET_SCH_CAKE=y
++CONFIG_NET_SCH_PIE=y
++CONFIG_NET_SCH_DEFAULT=y
++CONFIG_DEFAULT_FQ_CODEL=y
++# Extra TCP congestion controls, selectable at runtime (default stays bbr)
++CONFIG_TCP_CONG_WESTWOOD=y
++CONFIG_TCP_CONG_HTCP=y
++CONFIG_TCP_CONG_HYBLA=y
++CONFIG_TCP_CONG_VEGAS=y
++CONFIG_TCP_CONG_VENO=y
++CONFIG_TCP_CONG_ILLINOIS=y
++CONFIG_TCP_CONG_YEAH=y
++CONFIG_TCP_CONG_LP=y
+ 
+ # Kprofiles
+ CONFIG_KPROFILES=y
+@@ -157,3 +171,6 @@ CONFIG_ARM64_TUNE_CORTEX_A55=y
+ # Block: writeback throttling keeps reads responsive under heavy writes
+ CONFIG_BLK_WBT=y
+ CONFIG_BLK_WBT_MQ=y
++
++# Extra cpufreq governor (schedutil stays default)
++CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
+-- 
+2.43.0
+

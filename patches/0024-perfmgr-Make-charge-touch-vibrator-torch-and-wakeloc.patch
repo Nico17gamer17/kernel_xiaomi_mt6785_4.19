@@ -1,0 +1,941 @@
+From ae924b3c84aca466247825683fd59cf7bdf03464 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 02:16:53 +0000
+Subject: [PATCH 24/29] perfmgr: Make charge, touch, vibrator, torch and
+ wakelock nodes functional
+
+Wire more /proc/perfmgr nodes from the POX gaming_mode layer to real
+4.19 drivers instead of stored-only values:
+
+- battery_limit, charge_watt, battery_status: exported setters/getters
+  for the existing charge control (charge_limit, charge_watt, status) in
+  mtk_charger.c; the sysfs nodes now share the same helpers.
+- fast_charge: USB data port (SDP) charging at 900 mA instead of 500 mA,
+  in both switch-charging algorithms. It does not jump to the "done"
+  label, so thermal, JEITA and charge_watt limits still apply. Off by
+  default. (The old stored value claimed 18 W was forced, which stopped
+  being true once CONFIG_MTK_CHARGER_UNLIMITED was reverted.)
+- touch_game_mode, touch_sensitivity, dt2w: in-kernel helpers in the
+  Xiaomi touchfeature driver that call the active panel's setModeValue()
+  and send the same EV_SYN/SYN_CONFIG wakeup-gesture request the touch
+  HAL uses. The NT36672A and FTS8719 drivers register their input device
+  only after a successful probe. Also fix a leak in both drivers' mode
+  switch work ("if (!sw) kfree(sw)" never freed the work item).
+- vibrator_strength: set RG_VIBR_VOSEL using only documented codes and
+  never above the DT vib_vol, same rule as the vmax sysfs node.
+- torch_brightness: grade the MT6360 torch onto the stock levels 1..3
+  (never above stock current), with a balanced driver reference.
+- wakelock_blocker: new Boeffla-style blocker in the PM wakeup core.
+  Soft wakeup sources named in /sys/kernel/wakelock_blocker/list are not
+  activated; hard wakeup events are never blocked; the list starts empty.
+  The RCU-protected lookup is skipped entirely while disabled. Wakeup
+  source stats are exposed in /proc/wakeup_sources (root only), since
+  debugfs is disabled on this kernel.
+
+pd_min_watt/pd_max_watt stay stored: this tree's PD algorithm never reads
+pdc_max_watt when choosing a PDO.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/base/power/wakeup.c                   | 196 +++++++++++++++++-
+ drivers/input/touchscreen/NT36672A/nt36xxx.c  |   6 +-
+ .../touchscreen/fts8719/focaltech_core.c      |   6 +-
+ .../input/touchscreen/xiaomi/xiaomi_touch.c   |  77 +++++++
+ .../input/touchscreen/xiaomi/xiaomi_touch.h   |  12 ++
+ .../flashlight/flashlights-mt6360-mt6785.c    |  57 +++++
+ .../mediatek/performance/gaming_mode_compat.c | 144 ++++++++++---
+ drivers/misc/mediatek/vibrator/vibrator_drv.c |  39 ++++
+ .../supply/mediatek/charger/mtk_charger.c     |  99 ++++++---
+ .../mediatek/charger/mtk_charger_intf.h       |   8 +
+ .../charger/mtk_dual_switch_charging.c        |   4 +
+ .../mediatek/charger/mtk_switch_charging.c    |   4 +
+ 12 files changed, 591 insertions(+), 61 deletions(-)
+
+diff --git a/drivers/base/power/wakeup.c b/drivers/base/power/wakeup.c
+index 07762edad..87e7c6562 100644
+--- a/drivers/base/power/wakeup.c
++++ b/drivers/base/power/wakeup.c
+@@ -19,6 +19,10 @@
+ #include <linux/irqdesc.h>
+ #include <linux/wakeup_reason.h>
+ #include <trace/events/power.h>
++#include <linux/proc_fs.h>
++#include <linux/ctype.h>
++#include <linux/rcupdate.h>
++#include <linux/kobject.h>
+ 
+ #include "power.h"
+ 
+@@ -573,6 +577,112 @@ static void wakeup_source_report_event(struct wakeup_source *ws, bool hard)
+ 		pm_system_wakeup();
+ }
+ 
++/*
++ * Wakelock blocker (Boeffla-style). When enabled, soft wakeup sources whose
++ * name is in the ';'-separated list are not activated, so they cannot keep
++ * the system awake. Hard wakeup events (real hardware wake requests) are
++ * never blocked. The list starts empty: enabling alone blocks nothing.
++ *   /sys/kernel/wakelock_blocker/{enabled,list,blocked_count}
++ *   /proc/perfmgr/wakelock_blocker (enable flag)
++ *   /proc/wakeup_sources (root only: names/stats, debugfs is off here)
++ */
++#define WLB_LIST_MAX	1024
++
++struct wlb_list {
++	struct rcu_head rcu;
++	char names[];		/* ";a;b;" (leading/trailing ';') */
++};
++
++static struct wlb_list __rcu *wlb_list;
++static bool wlb_enabled;
++static DEFINE_MUTEX(wlb_mutex);
++static atomic_t wlb_blocked = ATOMIC_INIT(0);
++
++static bool wlb_is_blocked(struct wakeup_source *ws)
++{
++	struct wlb_list *l;
++	const char *p;
++	size_t n;
++	bool hit = false;
++
++	if (likely(!READ_ONCE(wlb_enabled)) || !ws->name || !*ws->name)
++		return false;
++
++	n = strlen(ws->name);
++	rcu_read_lock();
++	l = rcu_dereference(wlb_list);
++	if (l) {
++		for (p = l->names; (p = strstr(p, ws->name)) != NULL; p++) {
++			if (p > l->names && p[-1] == ';' && p[n] == ';') {
++				hit = true;
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++
++	if (hit)
++		atomic_inc(&wlb_blocked);
++	return hit;
++}
++
++void wakelock_blocker_set_enabled(int enable)
++{
++	WRITE_ONCE(wlb_enabled, !!enable);
++}
++EXPORT_SYMBOL(wakelock_blocker_set_enabled);
++
++int wakelock_blocker_get_enabled(void)
++{
++	return READ_ONCE(wlb_enabled);
++}
++EXPORT_SYMBOL(wakelock_blocker_get_enabled);
++
++static int wlb_set_list(const char *buf, size_t count)
++{
++	struct wlb_list *nl = NULL, *old;
++	size_t i, len = 0;
++
++	if (count > WLB_LIST_MAX - 3)
++		return -EINVAL;
++
++	/* strip trailing newline/whitespace */
++	while (count && isspace(buf[count - 1]))
++		count--;
++
++	if (count) {
++		nl = kmalloc(sizeof(*nl) + count + 3, GFP_KERNEL);
++		if (!nl)
++			return -ENOMEM;
++		nl->names[len++] = ';';
++		for (i = 0; i < count; i++) {
++			char c = buf[i];
++
++			if (c == ',' || c == '\n')
++				c = ';';
++			/* collapse empty entries */
++			if (c == ';' && nl->names[len - 1] == ';')
++				continue;
++			nl->names[len++] = c;
++		}
++		if (nl->names[len - 1] != ';')
++			nl->names[len++] = ';';
++		nl->names[len] = '\0';
++		if (len <= 1) {
++			kfree(nl);
++			nl = NULL;
++		}
++	}
++
++	mutex_lock(&wlb_mutex);
++	old = rcu_dereference_protected(wlb_list, lockdep_is_held(&wlb_mutex));
++	rcu_assign_pointer(wlb_list, nl);
++	mutex_unlock(&wlb_mutex);
++	if (old)
++		kfree_rcu(old, rcu);
++	return 0;
++}
++
+ /**
+  * __pm_stay_awake - Notify the PM core of a wakeup event.
+  * @ws: Wakeup source object associated with the source of the event.
+@@ -583,7 +693,7 @@ void __pm_stay_awake(struct wakeup_source *ws)
+ {
+ 	unsigned long flags;
+ 
+-	if (!ws)
++	if (!ws || wlb_is_blocked(ws))
+ 		return;
+ 
+ 	spin_lock_irqsave(&ws->lock, flags);
+@@ -771,7 +881,7 @@ void pm_wakeup_ws_event(struct wakeup_source *ws, unsigned int msec, bool hard)
+ 	unsigned long flags;
+ 	unsigned long expires;
+ 
+-	if (!ws)
++	if (!ws || (!hard && wlb_is_blocked(ws)))
+ 		return;
+ 
+ 	spin_lock_irqsave(&ws->lock, flags);
+@@ -1180,3 +1290,85 @@ static int __init wakeup_sources_debugfs_init(void)
+ }
+ 
+ postcore_initcall(wakeup_sources_debugfs_init);
++
++static ssize_t wlb_enabled_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(wlb_enabled));
++}
++
++static ssize_t wlb_enabled_store(struct kobject *kobj,
++				 struct kobj_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 10, &val))
++		return -EINVAL;
++	wakelock_blocker_set_enabled(val);
++	return count;
++}
++
++static ssize_t wlb_list_show(struct kobject *kobj,
++			     struct kobj_attribute *attr, char *buf)
++{
++	struct wlb_list *l;
++	ssize_t ret = 0;
++
++	rcu_read_lock();
++	l = rcu_dereference(wlb_list);
++	/* print without the leading ';' */
++	if (l)
++		ret = scnprintf(buf, PAGE_SIZE, "%s\n", l->names + 1);
++	else
++		ret = scnprintf(buf, PAGE_SIZE, "\n");
++	rcu_read_unlock();
++	return ret;
++}
++
++static ssize_t wlb_list_store(struct kobject *kobj,
++			      struct kobj_attribute *attr,
++			      const char *buf, size_t count)
++{
++	int ret = wlb_set_list(buf, count);
++
++	return ret ? ret : count;
++}
++
++static ssize_t wlb_count_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&wlb_blocked));
++}
++
++static struct kobj_attribute wlb_enabled_attr =
++	__ATTR(enabled, 0644, wlb_enabled_show, wlb_enabled_store);
++static struct kobj_attribute wlb_list_attr =
++	__ATTR(list, 0644, wlb_list_show, wlb_list_store);
++static struct kobj_attribute wlb_count_attr =
++	__ATTR(blocked_count, 0444, wlb_count_show, NULL);
++
++static struct attribute *wlb_attrs[] = {
++	&wlb_enabled_attr.attr,
++	&wlb_list_attr.attr,
++	&wlb_count_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group wlb_attr_group = {
++	.attrs = wlb_attrs,
++};
++
++static int __init wakelock_blocker_init(void)
++{
++	struct kobject *kobj;
++
++	kobj = kobject_create_and_add("wakelock_blocker", kernel_kobj);
++	if (!kobj || sysfs_create_group(kobj, &wlb_attr_group))
++		pr_err("wakelock_blocker: sysfs init failed\n");
++
++	/* debugfs is disabled on this kernel: expose the stats in procfs */
++	proc_create("wakeup_sources", 0400, NULL, &wakeup_sources_stats_fops);
++	return 0;
++}
++late_initcall(wakelock_blocker_init);
+diff --git a/drivers/input/touchscreen/NT36672A/nt36xxx.c b/drivers/input/touchscreen/NT36672A/nt36xxx.c
+index 681ea75cf..14e5595d3 100644
+--- a/drivers/input/touchscreen/NT36672A/nt36xxx.c
++++ b/drivers/input/touchscreen/NT36672A/nt36xxx.c
+@@ -1690,10 +1690,7 @@ static void nvt_switch_mode_work(struct work_struct *work)
+ 	/*enable dbclick in resume produce if at suspend state*/
+ 	tp_enable_doubleclick(!!ts_data->db_wakeup);
+ 
+-	if (!sw) {
+-		kfree(sw);
+-		sw = NULL;
+-	}
++	kfree(sw);	/* was "if (!sw) kfree(sw)": leaked every switch */
+ }
+ 
+ static int nvt_input_event(struct input_dev *dev, unsigned int type,
+@@ -2548,6 +2545,7 @@ static int32_t nvt_ts_probe(struct platform_device *pdev)
+ 			xiaomi_touch_interfaces.palm_sensor_write = nvt_palm_sensor_write;
+ 			nvt_init_touchmode_data();
+ 			xiaomitouch_register_modedata(&xiaomi_touch_interfaces);
++			xiaomi_touch_set_input_dev(ts->input_dev);
+ #endif
+ 
+ 	bTouchIsAwake = 1;
+diff --git a/drivers/input/touchscreen/fts8719/focaltech_core.c b/drivers/input/touchscreen/fts8719/focaltech_core.c
+index 8bfca79e0..36ff4b5f7 100644
+--- a/drivers/input/touchscreen/fts8719/focaltech_core.c
++++ b/drivers/input/touchscreen/fts8719/focaltech_core.c
+@@ -786,10 +786,7 @@ static void fts_switch_mode_work(struct work_struct *work)
+ 		 FTS_INFO("%s double click wakeup", ts_data->db_wakeup ? "ENABLE" : "DISABLE");
+ 	}
+ 	tp_enable_doubleclick(!!ts_data->db_wakeup);
+-	if (!sw) {
+-		kfree(sw);
+-		sw = NULL;
+-	}
++	kfree(sw);	/* was "if (!sw) kfree(sw)": leaked every switch */
+ }
+ 
+ static int fts_input_event(struct input_dev *dev, unsigned int type,
+@@ -1918,6 +1915,7 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
+ 	xiaomi_touch_interfaces.getModeAll = fts_get_mode_all;
+ 	fts_init_touchmode_data();
+ 	xiaomitouch_register_modedata(&xiaomi_touch_interfaces);
++	xiaomi_touch_set_input_dev(ts_data->input_dev);
+ #endif
+ 
+ 	FTS_FUNC_EXIT();
+diff --git a/drivers/input/touchscreen/xiaomi/xiaomi_touch.c b/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
+index c802beb2d..1905f246c 100755
+--- a/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
++++ b/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
+@@ -1,5 +1,6 @@
+ #define pr_fmt(fmt)	"[MI_TOUCH][%s:%d]" fmt, __func__, __LINE__
+ 
++#include <linux/input.h>
+ #include "xiaomi_touch.h"
+ 
+ static struct xiaomi_touch_pdata *touch_pdata;
+@@ -181,6 +182,82 @@ int xiaomitouch_register_modedata(struct xiaomi_touch_interface *data)
+ 	return ret;
+ }
+ 
++static struct input_dev *mi_touch_input;
++static int mi_touch_dt2w;
++
++/* Called by the panel driver once its probe has fully succeeded. */
++void xiaomi_touch_set_input_dev(struct input_dev *dev)
++{
++	mutex_lock(&xiaomi_touch_dev.mutex);
++	mi_touch_input = dev;
++	mutex_unlock(&xiaomi_touch_dev.mutex);
++}
++EXPORT_SYMBOL(xiaomi_touch_set_input_dev);
++
++int xiaomi_touch_set_mode_value(int mode, int value)
++{
++	int ret = -ENODEV;
++
++	if (mode < 0 || mode >= Touch_Mode_NUM)
++		return -EINVAL;
++	if (!touch_pdata || !touch_pdata->touch_data)
++		return -ENODEV;
++
++	mutex_lock(&xiaomi_touch_dev.mutex);
++	if (touch_pdata->touch_data->setModeValue)
++		ret = touch_pdata->touch_data->setModeValue(mode, value);
++	mutex_unlock(&xiaomi_touch_dev.mutex);
++	return ret;
++}
++EXPORT_SYMBOL(xiaomi_touch_set_mode_value);
++
++int xiaomi_touch_get_mode_value(int mode, int value_type)
++{
++	int ret = -ENODEV;
++
++	if (mode < 0 || mode >= Touch_Mode_NUM)
++		return -EINVAL;
++	if (!touch_pdata || !touch_pdata->touch_data)
++		return -ENODEV;
++
++	mutex_lock(&xiaomi_touch_dev.mutex);
++	if (touch_pdata->touch_data->getModeValue)
++		ret = touch_pdata->touch_data->getModeValue(mode, value_type);
++	mutex_unlock(&xiaomi_touch_dev.mutex);
++	return ret;
++}
++EXPORT_SYMBOL(xiaomi_touch_get_mode_value);
++
++/*
++ * Double tap to wake: same EV_SYN/SYN_CONFIG request the touch HAL sends
++ * (INPUT_EVENT_WAKEUP_MODE_OFF = 4, _ON = 5 in the NT36672A/FTS drivers).
++ */
++#define MI_INPUT_EVENT_WAKEUP_MODE_OFF	4
++#define MI_INPUT_EVENT_WAKEUP_MODE_ON	5
++
++int xiaomi_touch_set_dt2w(int enable)
++{
++	int ret = -ENODEV;
++
++	mutex_lock(&xiaomi_touch_dev.mutex);
++	if (mi_touch_input) {
++		input_event(mi_touch_input, EV_SYN, SYN_CONFIG,
++			    enable ? MI_INPUT_EVENT_WAKEUP_MODE_ON :
++				     MI_INPUT_EVENT_WAKEUP_MODE_OFF);
++		mi_touch_dt2w = !!enable;
++		ret = 0;
++	}
++	mutex_unlock(&xiaomi_touch_dev.mutex);
++	return ret;
++}
++EXPORT_SYMBOL(xiaomi_touch_set_dt2w);
++
++int xiaomi_touch_get_dt2w(void)
++{
++	return mi_touch_dt2w;
++}
++EXPORT_SYMBOL(xiaomi_touch_get_dt2w);
++
+ int update_palm_sensor_value(int value)
+ {
+ 	struct xiaomi_touch *dev = NULL;
+diff --git a/drivers/input/touchscreen/xiaomi/xiaomi_touch.h b/drivers/input/touchscreen/xiaomi/xiaomi_touch.h
+index 8837e7175..b591619fe 100755
+--- a/drivers/input/touchscreen/xiaomi/xiaomi_touch.h
++++ b/drivers/input/touchscreen/xiaomi/xiaomi_touch.h
+@@ -138,6 +138,18 @@ struct xiaomi_touch *xiaomi_touch_dev_get(int minor);
+ 
+ extern struct class *get_xiaomi_touch_class(void);
+ 
++/*
++ * In-kernel access to the active panel's touch modes (/proc/perfmgr nodes).
++ * They go through the same setModeValue()/input-event paths the touch HAL
++ * uses, so the panel driver still validates and clamps every value.
++ */
++struct input_dev;
++extern void xiaomi_touch_set_input_dev(struct input_dev *dev);
++extern int xiaomi_touch_set_mode_value(int mode, int value);
++extern int xiaomi_touch_get_mode_value(int mode, int value_type);
++extern int xiaomi_touch_set_dt2w(int enable);
++extern int xiaomi_touch_get_dt2w(void);
++
+ extern struct device *get_xiaomi_touch_dev(void);
+ 
+ extern int update_palm_sensor_value(int value);
+diff --git a/drivers/misc/mediatek/flashlight/flashlights-mt6360-mt6785.c b/drivers/misc/mediatek/flashlight/flashlights-mt6360-mt6785.c
+index cd98e78c0..67ca82b97 100644
+--- a/drivers/misc/mediatek/flashlight/flashlights-mt6360-mt6785.c
++++ b/drivers/misc/mediatek/flashlight/flashlights-mt6360-mt6785.c
+@@ -1100,6 +1100,63 @@ static void mt6360_torch2_brightness_set(struct led_classdev *led_cdev,
+ 	return;
+ }
+ 
++/*
++ * /proc/perfmgr/torch_brightness backend: 0 = off, 1..255 graded onto the
++ * stock torch levels 1..3 (50/75/100 mA per LED, both LEDs) - never above
++ * the level the stock torch uses. One driver reference is held while lit,
++ * so the usage count stays balanced however often it is toggled.
++ */
++static DEFINE_MUTEX(mt6360_pox_torch_mutex);
++static int mt6360_pox_torch_val;
++static bool mt6360_pox_torch_ref;
++
++int mt6360_pox_torch_set(int val)
++{
++	int level;
++
++	if (!flashlight_dev_ch1 || !flashlight_dev_ch2)
++		return -ENODEV;
++
++	val = clamp(val, 0, 255);
++	mutex_lock(&mt6360_pox_torch_mutex);
++	mt6360_disable(MT6360_CHANNEL_CH1);
++	mt6360_disable(MT6360_CHANNEL_CH2);
++	mt6360_en_ch1 = MT6360_DISABLE;
++	mt6360_en_ch2 = MT6360_DISABLE;
++
++	if (!val) {
++		if (mt6360_pox_torch_ref) {
++			mt6360_set_driver(0);
++			mt6360_pox_torch_ref = false;
++		}
++	} else {
++		level = 1 + (val - 1) * 3 / 255;	/* 1..3 */
++		if (!mt6360_pox_torch_ref) {
++			mt6360_set_driver(1);
++			mt6360_pox_torch_ref = true;
++		}
++		flashlight_set_torch_brightness(flashlight_dev_ch1,
++						mt6360_torch_level[level]);
++		flashlight_set_torch_brightness(flashlight_dev_ch2,
++						mt6360_torch_level[level]);
++		mt6360_timeout_ms[MT6360_CHANNEL_CH1] = 0;
++		mt6360_timeout_ms[MT6360_CHANNEL_CH2] = 0;
++		mt6360_en_ch1 = MT6360_ENABLE_TORCH;
++		mt6360_en_ch2 = MT6360_ENABLE_TORCH;
++		mt6360_enable();
++	}
++	mt6360_pox_torch_val = val;
++	mutex_unlock(&mt6360_pox_torch_mutex);
++	return 0;
++}
++EXPORT_SYMBOL(mt6360_pox_torch_set);
++
++int mt6360_pox_torch_get(void)
++{
++	return mt6360_pox_torch_val;
++}
++EXPORT_SYMBOL(mt6360_pox_torch_get);
++
+ static enum led_brightness mtk_pmic_flashlight_brightness_get(struct led_classdev *led_cdev)
+ {
+ 	return g_flashlight_brightness;
+diff --git a/drivers/misc/mediatek/performance/gaming_mode_compat.c b/drivers/misc/mediatek/performance/gaming_mode_compat.c
+index 768fa5a8a..7d29cb0ff 100644
+--- a/drivers/misc/mediatek/performance/gaming_mode_compat.c
++++ b/drivers/misc/mediatek/performance/gaming_mode_compat.c
+@@ -8,7 +8,7 @@
+  * those driver-side helpers either do not exist or live behind different,
+  * restructured APIs.
+  *
+- * To let the /proc/perfmgr/* nodes exist and link, this file provides those
++ * To let the /proc/perfmgr nodes exist and link, this file provides those
+  * symbols. Each shim is one of two kinds, and which is which is stated per
+  * function below:
+  *
+@@ -35,10 +35,40 @@ void set_capacity_margin(unsigned int margin)
+ 		capacity_margin = margin;
+ }
+ 
+-/* ---- FUNCTIONAL-ish: fast charge reflects the forced-18W build (patch 0020) ---- */
+-static int s_fast_charge = 1;	/* 18W forced unconditionally by UNLIMITED */
+-int pox_fast_charge_get(void) { return s_fast_charge; }
+-void pox_fast_charge_set(int enable) { s_fast_charge = !!enable; }
++/* ---- FUNCTIONAL: charging controls (MTK charger, see mtk_charger.c) ---- */
++/* Exported by drivers/power/supply/mediatek/charger/mtk_charger.c */
++extern int mtk_chg_ctl_watt_get(void);
++extern void mtk_chg_ctl_watt_set(int watt);
++extern void mtk_chg_ctl_bypass_set(int enable);
++extern int mtk_chg_ctl_bypass_get(void);
++extern void mtk_chg_ctl_limit_set(int limit);
++extern int mtk_chg_ctl_limit_get(void);
++extern void mtk_chg_ctl_fast_usb_set(int enable);
++extern int mtk_chg_ctl_fast_usb_get(void);
++extern int mtk_chg_ctl_status_get(char *buf, size_t size);
++
++/*
++ * fast_charge: USB fast charge on data ports (SDP 500 mA -> 900 mA). Thermal,
++ * JEITA and charge_watt limits still apply. Default off.
++ */
++int pox_fast_charge_get(void) { return mtk_chg_ctl_fast_usb_get(); }
++void pox_fast_charge_set(int enable) { mtk_chg_ctl_fast_usb_set(enable); }
++
++/* charge_watt: real ceiling on adapter power (5..18 W) in the dual-switch algo */
++int pox_charge_watt_get(void) { return mtk_chg_ctl_watt_get(); }
++void pox_charge_watt_set(int watt) { mtk_chg_ctl_watt_set(watt); }
++
++/* battery_limit: stop charging at this SoC (50..99; 0/100 = no limit) */
++int pox_battery_limit_get(void) { return mtk_chg_ctl_limit_get(); }
++void pox_battery_limit_set(int limit) { mtk_chg_ctl_limit_set(limit); }
++
++/* battery_status: live charge-control state (CHARGING, BYPASS_MODE, ...) */
++int pox_battery_status_get(char *buf, size_t size)
++{
++	if (!buf || size == 0)
++		return 0;
++	return mtk_chg_ctl_status_get(buf, size);
++}
+ 
+ /* ============================ STORED-only shims ============================ */
+ /* These keep the written value readable; they do not drive hardware on 4.19. */
+@@ -61,42 +91,49 @@ void pox_fast_charge_set(int enable) { s_fast_charge = !!enable; }
+  * bypass_mode). Enabling it holds the battery FET off so the device runs
+  * from the adapter (VBUS), reducing heat and wear while gaming plugged in.
+  */
+-extern void mtk_chg_ctl_bypass_set(int enable);
+-extern int mtk_chg_ctl_bypass_get(void);
+ int pox_battery_bypass_get(void) { return mtk_chg_ctl_bypass_get(); }
+ void pox_battery_bypass_set(int v) { mtk_chg_ctl_bypass_set(v); }
+ 
+-POX_STORE_RW_VOID(battery_limit, 100)
+-POX_STORE_RW_INT(touch_game_mode, 0)
+-POX_STORE_RW_INT(touch_sensitivity, 0)
+ POX_STORE_RW_INT(headphone_gain, 0)
+-POX_STORE_RW_INT(vibrator_strength, 128)
+-POX_STORE_RW_VOID(wakelock_blocker, 0)
+-POX_STORE_RW_VOID(charge_watt, 18)
++/*
++ * wakelock_blocker: FUNCTIONAL enable flag of the blocker in
++ * drivers/base/power/wakeup.c. Which wakelocks it blocks is set in
++ * /sys/kernel/wakelock_blocker/list (empty by default = blocks nothing).
++ */
++extern void wakelock_blocker_set_enabled(int enable);
++extern int wakelock_blocker_get_enabled(void);
++int pox_wakelock_blocker_get(void) { return wakelock_blocker_get_enabled(); }
++void pox_wakelock_blocker_set(int v) { wakelock_blocker_set_enabled(v); }
++/*
++ * pd_min_watt / pd_max_watt stay STORED: this tree's PD algorithm never reads
++ * pdc_max_watt when picking a PDO, so there is no real knob behind them.
++ * charge_watt above is the working power cap (it also bounds PD input).
++ */
+ POX_STORE_RW_VOID(pd_min_watt, 5)
+ POX_STORE_RW_VOID(pd_max_watt, 18)
+-POX_STORE_RW_INT(dt2w, 0)
+ POX_STORE_RW_INT(mic_gain, 0)
+ POX_STORE_RW_INT(active_mic, 0)
+ POX_STORE_RW_VOID(dynamic_fsync, 0)
+ 
+-/* battery status is read-only text */
+-static int s_battery_status;
+-int pox_battery_status_get(char *buf, size_t size)
+-{
+-	if (!buf || size == 0)
+-		return 0;
+-	return scnprintf(buf, size, "%d\n", s_battery_status);
+-}
+-
+ /* display / LED helpers (no 4.19 getter; store last value) */
+ static int s_hbm_mode;
+ int pox_lm36273_hbm_set(int mode) { s_hbm_mode = mode; return 0; }
+ int pox_lm36273_hbm_get(void) { return s_hbm_mode; }
+ 
+-static int s_torch_brightness = 255;
++/*
++ * torch_brightness: FUNCTIONAL on the MT6360 (mt6785) flash driver.
++ * 0 = off, 1..255 -> stock torch levels 1..3 (never above stock current).
++ */
++#if IS_ENABLED(CONFIG_MTK_FLASHLIGHT_MT6360)
++extern int mt6360_pox_torch_set(int val);
++extern int mt6360_pox_torch_get(void);
++int pox_torch_brightness_set(int val) { return mt6360_pox_torch_set(val); }
++int pox_torch_brightness_get(void) { return mt6360_pox_torch_get(); }
++#else
++static int s_torch_brightness;
+ int pox_torch_brightness_set(int val) { s_torch_brightness = val; return 0; }
+ int pox_torch_brightness_get(void) { return s_torch_brightness; }
++#endif
+ 
+ static int s_backlight_level;
+ int disp_pwm_get_backlight_level(void) { return s_backlight_level; }
+@@ -126,3 +163,62 @@ int schedutil_set_up_rate_limit_us(int cpu, unsigned int rate_limit_us)
+ { (void)cpu; (void)rate_limit_us; return 0; }
+ int schedutil_set_down_rate_limit_us(int cpu, unsigned int rate_limit_us)
+ { (void)cpu; (void)rate_limit_us; return 0; }
++
++/* ---- FUNCTIONAL: touch (Xiaomi touchfeature of the active panel) ---- */
++#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
++#include "../../../input/touchscreen/xiaomi/xiaomi_touch.h"
++
++/* touch_game_mode 0/1 -> Touch_Game_Mode (panel validates the value) */
++int pox_touch_game_mode_set(int v)
++{
++	return xiaomi_touch_set_mode_value(Touch_Game_Mode, v);
++}
++int pox_touch_game_mode_get(void)
++{
++	int v = xiaomi_touch_get_mode_value(Touch_Game_Mode, GET_CUR_VALUE);
++
++	return v < 0 ? 0 : v;
++}
++
++/*
++ * touch_sensitivity 0..3 -> Touch_UP_THRESHOLD; the panel clamps it to its
++ * own range (NT36672A/FTS8719: 0..2).
++ */
++int pox_touch_sensitivity_set(int v)
++{
++	return xiaomi_touch_set_mode_value(Touch_UP_THRESHOLD, v);
++}
++int pox_touch_sensitivity_get(void)
++{
++	int v = xiaomi_touch_get_mode_value(Touch_UP_THRESHOLD, GET_CUR_VALUE);
++
++	return v < 0 ? 0 : v;
++}
++
++/* dt2w 0/1 -> same wakeup-gesture request the touch HAL sends */
++int pox_dt2w_set(int v) { return xiaomi_touch_set_dt2w(v); }
++int pox_dt2w_get(void) { return xiaomi_touch_get_dt2w(); }
++#else
++POX_STORE_RW_INT(touch_game_mode, 0)
++POX_STORE_RW_INT(touch_sensitivity, 0)
++POX_STORE_RW_INT(dt2w, 0)
++#endif
++
++/*
++ * vibrator_strength: FUNCTIONAL. 0..13 is a PMIC RG_VIBR_VOSEL code; the
++ * vibrator driver uses only documented codes and never exceeds the DT
++ * vib_vol (stock maximum), same rule as its vmax sysfs node.
++ */
++#if IS_ENABLED(CONFIG_MTK_VIBRATOR)
++extern int mtk_vibr_set_vosel(int code);
++extern int mtk_vibr_get_vosel(void);
++int pox_vibrator_strength_set(int v) { return mtk_vibr_set_vosel(v); }
++int pox_vibrator_strength_get(void)
++{
++	int v = mtk_vibr_get_vosel();
++
++	return v < 0 ? 0 : v;
++}
++#else
++POX_STORE_RW_INT(vibrator_strength, 0)
++#endif
+diff --git a/drivers/misc/mediatek/vibrator/vibrator_drv.c b/drivers/misc/mediatek/vibrator/vibrator_drv.c
+index cd7755247..362863875 100644
+--- a/drivers/misc/mediatek/vibrator/vibrator_drv.c
++++ b/drivers/misc/mediatek/vibrator/vibrator_drv.c
+@@ -237,6 +237,45 @@ static ssize_t vibr_vmax_store(struct device *dev,
+ 	return ret;
+ }
+ 
++/*
++ * /proc/perfmgr/vibrator_strength: request a RG_VIBR_VOSEL code (0..13).
++ * Only the documented codes are used (see vibrator.c; the rest are
++ * reserved) and never above the DT vib_vol (vib_vol_max), exactly like
++ * the vmax sysfs node: strength can be lowered, never pushed past stock.
++ */
++static const int vibr_vosel_valid[] = { 0, 1, 2, 4, 5, 8, 9, 11, 13 };
++
++int mtk_vibr_set_vosel(int code)
++{
++	struct vibrator_hw *hw = mt_get_cust_vibrator_hw();
++	int i, best = -1;
++
++	if (!hw)
++		return -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(vibr_vosel_valid); i++)
++		if (vibr_vosel_valid[i] <= code &&
++		    vibr_vosel_valid[i] <= hw->vib_vol_max)
++			best = vibr_vosel_valid[i];
++	if (best < 0)
++		return -EINVAL;
++
++	if (best != hw->vib_vol) {
++		hw->vib_vol = best;
++		vibr_power_set();
++	}
++	return 0;
++}
++EXPORT_SYMBOL(mtk_vibr_set_vosel);
++
++int mtk_vibr_get_vosel(void)
++{
++	struct vibrator_hw *hw = mt_get_cust_vibrator_hw();
++
++	return hw ? hw->vib_vol : -ENODEV;
++}
++EXPORT_SYMBOL(mtk_vibr_get_vosel);
++
+ static ssize_t vibr_vmax_max_show(struct device *dev,
+ 		struct device_attribute *attr, char *buf)
+ {
+diff --git a/drivers/power/supply/mediatek/charger/mtk_charger.c b/drivers/power/supply/mediatek/charger/mtk_charger.c
+index deecee0f2..010086882 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_charger.c
++++ b/drivers/power/supply/mediatek/charger/mtk_charger.c
+@@ -3491,6 +3491,75 @@ int mtk_chg_ctl_bypass_get(void)
+ }
+ EXPORT_SYMBOL(mtk_chg_ctl_bypass_get);
+ 
++/* Stop charging at this UI SoC; <50 or >=100 means no limit. */
++void mtk_chg_ctl_limit_set(int limit)
++{
++	if (limit < 50 || limit >= 100)
++		limit = 100;
++	chg_ctl_limit = limit;
++	if (chg_ctl_reason == CHG_CTL_LIMIT)
++		chg_ctl_reason = CHG_CTL_NONE;
++	chg_ctl_kick();
++}
++EXPORT_SYMBOL(mtk_chg_ctl_limit_set);
++
++int mtk_chg_ctl_limit_get(void)
++{
++	return chg_ctl_limit;
++}
++EXPORT_SYMBOL(mtk_chg_ctl_limit_get);
++
++/* A ceiling only: it can never raise current above DT/thermal limits */
++void mtk_chg_ctl_watt_set(int watt)
++{
++	WRITE_ONCE(chg_ctl_watt,
++		   clamp(watt, CHG_CTL_WATT_MIN, CHG_CTL_WATT_MAX));
++	chg_ctl_kick();
++}
++EXPORT_SYMBOL(mtk_chg_ctl_watt_set);
++
++/*
++ * USB fast charge: on a USB data port (SDP) draw the USB 3.x budget
++ * (900 mA) instead of the USB 2.0 500 mA. The charging algorithm keeps
++ * applying thermal, JEITA and charge_watt limits on top of it.
++ */
++static int chg_ctl_fast_usb;
++
++void mtk_chg_ctl_fast_usb_set(int enable)
++{
++	WRITE_ONCE(chg_ctl_fast_usb, !!enable);
++	chg_ctl_kick();
++}
++EXPORT_SYMBOL(mtk_chg_ctl_fast_usb_set);
++
++int mtk_chg_ctl_fast_usb_get(void)
++{
++	return READ_ONCE(chg_ctl_fast_usb);
++}
++EXPORT_SYMBOL(mtk_chg_ctl_fast_usb_get);
++
++int mtk_chg_ctl_status_get(char *buf, size_t size)
++{
++	if (!pinfo || !mtk_chg_check_vbus(pinfo))
++		return scnprintf(buf, size, "DISCHARGING\n");
++
++	switch (chg_ctl_reason) {
++	case CHG_CTL_BYPASS:
++		return scnprintf(buf, size, "BYPASS_MODE\n");
++	case CHG_CTL_LIMIT:
++		return scnprintf(buf, size, "CHARGE_LIMIT_REACHED (%d%%)\n",
++				 chg_ctl_limit);
++	case CHG_CTL_THERMAL:
++		return scnprintf(buf, size, "THERMAL_GUARD_ACTIVE (%dC)\n",
++				 chg_ctl_temp_limit);
++	case CHG_CTL_OVP:
++		return scnprintf(buf, size, "OVER_VOLTAGE_GUARD\n");
++	default:
++		return scnprintf(buf, size, "CHARGING\n");
++	}
++}
++EXPORT_SYMBOL(mtk_chg_ctl_status_get);
++
+ static ssize_t bypass_mode_show(struct kobject *kobj,
+ 				struct kobj_attribute *attr, char *buf)
+ {
+@@ -3525,12 +3594,7 @@ static ssize_t charge_limit_store(struct kobject *kobj,
+ 	if (kstrtoint(buf, 10, &val))
+ 		return -EINVAL;
+ 	/* <50 (e.g. 0 from the health HAL) or >=100 means no limit */
+-	if (val < 50 || val >= 100)
+-		val = 100;
+-	chg_ctl_limit = val;
+-	if (chg_ctl_reason == CHG_CTL_LIMIT)
+-		chg_ctl_reason = CHG_CTL_NONE;
+-	chg_ctl_kick();
++	mtk_chg_ctl_limit_set(val);
+ 	return count;
+ }
+ 
+@@ -3586,33 +3650,14 @@ static ssize_t charge_watt_store(struct kobject *kobj,
+ 
+ 	if (kstrtoint(buf, 10, &val))
+ 		return -EINVAL;
+-	/* A ceiling only: it can never raise current above DT limits */
+-	WRITE_ONCE(chg_ctl_watt,
+-		   clamp(val, CHG_CTL_WATT_MIN, CHG_CTL_WATT_MAX));
+-	chg_ctl_kick();
++	mtk_chg_ctl_watt_set(val);
+ 	return count;
+ }
+ 
+ static ssize_t status_show(struct kobject *kobj,
+ 			   struct kobj_attribute *attr, char *buf)
+ {
+-	if (!pinfo || !mtk_chg_check_vbus(pinfo))
+-		return scnprintf(buf, PAGE_SIZE, "DISCHARGING\n");
+-
+-	switch (chg_ctl_reason) {
+-	case CHG_CTL_BYPASS:
+-		return scnprintf(buf, PAGE_SIZE, "BYPASS_MODE\n");
+-	case CHG_CTL_LIMIT:
+-		return scnprintf(buf, PAGE_SIZE, "CHARGE_LIMIT_REACHED (%d%%)\n",
+-				 chg_ctl_limit);
+-	case CHG_CTL_THERMAL:
+-		return scnprintf(buf, PAGE_SIZE, "THERMAL_GUARD_ACTIVE (%dC)\n",
+-				 chg_ctl_temp_limit);
+-	case CHG_CTL_OVP:
+-		return scnprintf(buf, PAGE_SIZE, "OVER_VOLTAGE_GUARD\n");
+-	default:
+-		return scnprintf(buf, PAGE_SIZE, "CHARGING\n");
+-	}
++	return mtk_chg_ctl_status_get(buf, PAGE_SIZE);
+ }
+ 
+ static ssize_t battery_soc_show(struct kobject *kobj,
+diff --git a/drivers/power/supply/mediatek/charger/mtk_charger_intf.h b/drivers/power/supply/mediatek/charger/mtk_charger_intf.h
+index 621566698..9e6e1196e 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_charger_intf.h
++++ b/drivers/power/supply/mediatek/charger/mtk_charger_intf.h
+@@ -333,6 +333,14 @@ struct charger_data {
+ #define CHG_CTL_WATT_MAX	18
+ #define CHG_CTL_WATT_MIN	5
+ extern int mtk_chg_ctl_watt_get(void);
++extern void mtk_chg_ctl_watt_set(int watt);
++extern void mtk_chg_ctl_bypass_set(int enable);
++extern int mtk_chg_ctl_bypass_get(void);
++extern void mtk_chg_ctl_limit_set(int limit);
++extern int mtk_chg_ctl_limit_get(void);
++extern void mtk_chg_ctl_fast_usb_set(int enable);
++extern int mtk_chg_ctl_fast_usb_get(void);
++extern int mtk_chg_ctl_status_get(char *buf, size_t size);
+ 
+ struct charger_manager {
+ 	bool init_done;
+diff --git a/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c b/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c
+index 367afbd1b..59ebc8053 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c
++++ b/drivers/power/supply/mediatek/charger/mtk_dual_switch_charging.c
+@@ -333,6 +333,10 @@ dual_swchg_select_charging_current_limit(struct charger_manager *info)
+ 
+ 			pdata->charging_current_limit =
+ 						pdata->input_current_limit;
++		} else if (mtk_chg_ctl_fast_usb_get()) {
++			/* fast_charge: USB 3.x budget on a data port */
++			pdata->input_current_limit = 900000;
++			pdata->charging_current_limit = 900000;
+ 		} else {
+ 			pdata->input_current_limit =
+ 						info->data.usb_charger_current;
+diff --git a/drivers/power/supply/mediatek/charger/mtk_switch_charging.c b/drivers/power/supply/mediatek/charger/mtk_switch_charging.c
+index 8fe9edd12..ec4a1e51b 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_switch_charging.c
++++ b/drivers/power/supply/mediatek/charger/mtk_switch_charging.c
+@@ -228,6 +228,10 @@ static void swchg_select_charging_current_limit(struct charger_manager *info)
+ 
+ 			pdata->charging_current_limit =
+ 					pdata->input_current_limit;
++		} else if (mtk_chg_ctl_fast_usb_get()) {
++			/* fast_charge: USB 3.x budget on a data port */
++			pdata->input_current_limit = 900000;
++			pdata->charging_current_limit = 900000;
+ 		} else {
+ 			pdata->input_current_limit =
+ 					info->data.usb_charger_current;
+-- 
+2.43.0
+

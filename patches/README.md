@@ -35,6 +35,12 @@ compila `Image.gz-dtb` + módulos.
 | **0021** | **Hardening** (POX `db8f3c28a`): `CAP_SYS_ADMIN` en thermal `tp_pid`/`tp_test`, OTG test USB (+`compat_ioctl`, modo 0660), `tee_procfs` (arregla overflow de 1 byte + check de permiso) y los sysfs/ioctls de calibración de la batería. Solo rechaza escrituras no-root a interfaces de prueba |
 | **0022** ⚠️ | **Capa `gaming_mode` de POX** (los nodos `/proc/perfmgr/*`): porta `gaming_mode.c` (4117 líneas) + el motor de color de POX a `ddp_color.c` + una capa de compatibilidad `gaming_mode_compat.c`. Crea ~30 nodos; **unos funcionan de verdad, otros solo guardan el valor** (ver tabla abajo) |
 | **0023** | **Safety timer activo + `battery_bypass` real**: revierte `CONFIG_MTK_CHARGER_UNLIMITED` (los temporizadores de seguridad HW y SW vuelven a estar activos; se mantienen los fixes de corriente de 0020) y hace que `/proc/perfmgr/battery_bypass` use el mismo mecanismo real que `/sys/kernel/battery_protection/bypass_mode` (exporta `mtk_chg_ctl_bypass_set/get`): con `1` retiene la carga de la batería y el equipo corre desde VBUS |
+| **0024** | **Más nodos `/proc/perfmgr` funcionales**: `battery_limit`, `charge_watt`, `battery_status`, `fast_charge` (control de carga real), `touch_game_mode`, `touch_sensitivity`, `dt2w` (touchfeature de Xiaomi del panel activo), `vibrator_strength`, `torch_brightness` y `wakelock_blocker` (nuevo, estilo Boeffla). Arregla además un leak de memoria en el cambio de modo de los drivers de touch NT36672A/FTS8719 |
+| **0025** | **Compilador e I/O**: `-O3` (+ LTO a O3), código para Cortex-A55/A76 (`-mcpu=cortex-a55`, ARMv8.2-A), zram con `lz4` por defecto y *writeback throttling* (WBT) del bloque. Todo con opciones de Kconfig propias, desactivables |
+| **0026** | **Info de batería** en `/sys/kernel/battery_info/`: ciclos, salud, capacidad real/de diseño, corriente, voltaje, temperatura y % (solo lectura, datos del fuel gauge) |
+| **0027** | **Audio (MT6359)**: `headphone_gain` (+0-8 dB en auriculares) y `mic_gain` (+0-4 pasos de 6 dB en el micro) pasan a ser reales. Arregla además un off-by-one en el índice de ganancia del micro |
+| **0028** | **schedutil afinable**: nuevos tunables `freq_margin`, `hispeed_load`/`hispeed_freq` e `iowait_boost_enable`. Por defecto se comporta igual que stock |
+| **0029** | **Red + governor**: `fq_codel` como qdisc por defecto, CAKE y PIE disponibles, 8 algoritmos TCP más (bbr sigue por defecto) y el governor `conservative` |
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
@@ -53,15 +59,36 @@ devuelve el valor, pero no mueve hardware). Honestidad ante todo:
 - `set_capacity_margin` (umbral EAS real del scheduler)
 - `battery_bypass` (0023): retiene la carga de la batería y corre desde
   VBUS, igual que `/sys/kernel/battery_protection/bypass_mode`
+- `battery_limit` (0024): deja de cargar en ese % (50-99; `0`/`100` = sin
+  límite), mismo control que `/sys/kernel/battery_protection/charge_limit`
+- `charge_watt` (0024): tope real de potencia del cargador (5-18 W); solo
+  baja corriente, nunca supera los límites de fábrica/térmicos
+- `battery_status` (0024): estado real (`CHARGING`, `BYPASS_MODE`,
+  `CHARGE_LIMIT_REACHED`, `THERMAL_GUARD_ACTIVE`, ...)
+- `fast_charge` (0024): carga rápida por USB de datos (PC): 900 mA en vez de
+  500 mA. Siguen aplicando los límites térmicos/JEITA y `charge_watt`.
+  Apagado por defecto
+- `touch_game_mode`, `touch_sensitivity` (0-3), `dt2w` (0024): mismo camino
+  que usa el HAL de Xiaomi (touchfeature). El driver del panel valida el
+  valor (NT36672A/FTS8719 aceptan sensibilidad 0-2)
+- `vibrator_strength` (0024): código VOSEL del PMIC (0-13); solo usa códigos
+  documentados y nunca supera el máximo de fábrica del DT (puede bajar la
+  vibración, no subirla por encima de stock)
+- `torch_brightness` (0024): `0` apaga, `1-255` → 3 niveles de linterna
+  (50/75/100 mA por LED). Nunca por encima del nivel de fábrica
+- `wakelock_blocker` (0024): activa el bloqueador (ver sección abajo)
+- `headphone_gain` (0027): 0-8 dB extra en auriculares, sobre lo que pida
+  el HAL de audio; nunca pasa del máximo del propio códec
+- `mic_gain` (0027): 0-4 pasos de 6 dB extra en el micro (tope: 24 dB, el
+  máximo del PGA). Ambos se aplican en el siguiente cambio de volumen o al
+  conectar auriculares / abrir el micro
 
 **🟡 Solo almacén (nodo presente, no mueve hardware en 4.19):**
-`charge_watt`, `pd_min_watt`, `pd_max_watt`, `fast_charge`,
-`battery_limit`, `touch_game_mode`, `touch_sensitivity`, `dt2w`,
-`headphone_gain`, `mic_gain`, `active_mic`, `vibrator_strength`,
-`wakelock_blocker`, `dynamic_fsync`, `torch_brightness`, `opp_*_guard`,
-los `fbt_*` de rescate de fpsgo y el gaming-boost de GED. Requieren
-re-portar los drivers de POX (fpsgo/GED/touch/audio/LED), que difieren en
-4.19. El tope de OPP por `CPUFREQ_ADJUST` se neutralizó (ese mecanismo de
+`pd_min_watt`, `pd_max_watt` (el algoritmo PD de este árbol nunca lee
+`pdc_max_watt` al elegir el perfil, así que no hay perilla real detrás;
+el tope de potencia que funciona es `charge_watt`), `active_mic`, `dynamic_fsync`, `opp_*_guard`, los `fbt_*` de
+rescate de fpsgo y el gaming-boost de GED. Requieren re-portar drivers de
+POX (fpsgo/GED/audio) que difieren en 4.19. El tope de OPP por `CPUFREQ_ADJUST` se neutralizó (ese mecanismo de
 cpufreq se quitó del core backporteado de este árbol).
 
 ## Carga: safety timer activo (parches 0020 + 0023)
@@ -71,8 +98,118 @@ Type-C o un "rp error" no capen la corriente de forma innecesaria), pero
 **NO** desactiva el temporizador de seguridad: 0023 revierte
 `CONFIG_MTK_CHARGER_UNLIMITED`, así que tanto el safety timer del IC de
 carga como el de software quedan **activos** (comportamiento de fábrica).
-No se fuerza 18 W de forma permanente; `fast_charge` queda como nodo de
-almacén. Aun así vigila la temperatura al cargar.
+No se fuerza 18 W de forma permanente; `fast_charge` (0024) solo sube el
+USB de datos de 500 a 900 mA. Aun así vigila la temperatura al cargar.
+
+## Wakelock blocker (parche 0024)
+
+Bloquea wakelocks del kernel por nombre para que no impidan el reposo.
+Solo afecta a wakelocks "blandos": los eventos de despertar por hardware
+nunca se bloquean. **La lista empieza vacía**, así que activarlo no
+bloquea nada hasta que añadas nombres.
+
+```
+cat /proc/wakeup_sources                     # nombres y estadísticas (root)
+echo "nombre1;nombre2" > /sys/kernel/wakelock_blocker/list
+echo 1 > /sys/kernel/wakelock_blocker/enabled  # o /proc/perfmgr/wakelock_blocker
+cat /sys/kernel/wakelock_blocker/blocked_count
+```
+
+Los nombres deben coincidir exactamente (`wlan` no bloquea `wlan_rx`).
+Si bloqueas uno importante pueden retrasarse notificaciones, alarmas o la
+red en reposo: si notas algo raro, vacía la lista (`echo > .../list`).
+
+## Compilador e I/O (parche 0025)
+
+- `CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3`: `-O3` en vez de `-O2`, y el
+  optimizador de LTO también a nivel 3 (`--lto-O3`).
+- `CONFIG_ARM64_TUNE_CORTEX_A55`: `-mcpu=cortex-a55` (ARMv8.2-A + modelo de
+  scheduling del A55). Todo lo que habilita lo tiene también el A76, así
+  que es seguro en el G90T (2×A76 + 6×A55).
+- zram usa `lz4` por defecto (descompresión mucho más rápida que
+  `lzo-rle`, para volver antes a apps en segundo plano). Si Android fija
+  otro algoritmo al arrancar, manda el de Android.
+- `CONFIG_BLK_WBT` + `CONFIG_BLK_WBT_MQ`: limita la escritura en segundo
+  plano para que las lecturas sigan respondiendo durante instalaciones o
+  copias grandes.
+- Planificador de I/O: el de por defecto ya es `mq-deadline`; `bfq` y
+  `kyber` también están compilados y se pueden elegir en
+  `/sys/block/sdX/queue/scheduler`.
+
+No se tocó: `DEBUG_LIST` (protección anti-exploits que exige la config
+base de Android, coste despreciable) ni Polly (el código del kernel casi
+no tiene bucles que aproveche y aumenta el riesgo de miscompilación).
+
+## Info de batería (parche 0026)
+
+```
+cat /sys/kernel/battery_info/cycle_count          # ciclos de carga
+cat /sys/kernel/battery_info/health               # % de salud (p.ej. 92.35)
+cat /sys/kernel/battery_info/capacity_full_mah    # capacidad real estimada
+cat /sys/kernel/battery_info/capacity_design_mah  # 4500
+cat /sys/kernel/battery_info/current_ma           # mismo signo que current_now
+cat /sys/kernel/battery_info/voltage_mv
+cat /sys/kernel/battery_info/temp                 # °C
+cat /sys/kernel/battery_info/soc                  # % mostrado
+```
+
+`health` y `capacity_full_mah` dan `unknown` hasta que el fuel gauge haya
+calculado el envejecimiento (puede tardar unos ciclos tras flashear).
+
+## Audio: ganancia de auriculares y micro (parche 0027)
+
+```
+echo 4 > /proc/perfmgr/headphone_gain   # +4 dB en auriculares (0-8)
+echo 1 > /proc/perfmgr/mic_gain         # +6 dB en el micro (0-4)
+```
+
+Se suma a lo que pide Android, recortado al rango del códec. Subirlo mucho
+puede saturar (distorsión) con auriculares de baja impedancia o en
+grabaciones con mucho ruido; vuelve a `0` para el comportamiento stock.
+
+## Governors de CPU (parches 0028 + 0029)
+
+schedutil sigue siendo el governor por defecto y Kprofiles sigue ajustando
+sus `rate_limit`. Tunables nuevos en
+`/sys/devices/system/cpu/cpufreq/policy*/schedutil/`:
+
+| Tunable | Por defecto | Qué hace |
+|---|---|---|
+| `freq_margin` | `25` | Margen (%) sobre la carga al elegir frecuencia. `25` = stock (1.25×). Menos = más ahorro, más = más respuesta (0-100) |
+| `hispeed_load` | `90` | % de carga a partir del cual salta a `hispeed_freq` (1-100) |
+| `hispeed_freq` | `0` (apagado) | Frecuencia (kHz) a la que salta de golpe con carga alta. Se ignora en el modo batería de Kprofiles |
+| `iowait_boost_enable` | `1` | `0` desactiva el boost de frecuencia al esperar I/O (ahorra batería) |
+
+Ejemplo (subir rápido en los A76 al tocar la pantalla):
+```
+cat /sys/devices/system/cpu/cpufreq/policy6/scaling_available_frequencies
+echo 1800000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/hispeed_freq
+```
+
+También se compila `conservative` (además de schedutil, ondemand,
+powersave, userspace y performance).
+
+## Red (parche 0029)
+
+- qdisc por defecto `fq_codel` (menos *bufferbloat* que `pfifo_fast`);
+  `cake`, `pie` y `fq` se pueden elegir con `tc`.
+- Algoritmos TCP extra: `westwood`, `htcp`, `hybla`, `vegas`, `veno`,
+  `illinois`, `yeah`, `lp`. `bbr` sigue por defecto. Para cambiar:
+  ```
+  cat /proc/sys/net/ipv4/tcp_available_congestion_control
+  echo westwood > /proc/sys/net/ipv4/tcp_congestion_control
+  ```
+
+## SUSFS: no incluido (por ahora)
+
+La rama de SUSFS para 4.19 (`susfs4ksu` `kernel-4.19`, última de feb 2025)
+necesita dos partes: los hooks del kernel (6 de sus 19 ficheros no
+aplican en este árbol y habría que portarlos) y un parche para KernelSU que
+reciba sus comandos por `prctl`. KernelSU-Next `v3.4.0-legacy` ya no tiene
+ese canal (usa su propio *supercall*) ni soporte SUSFS, así que el parche
+de KernelSU no sirve tal cual y habría que portarlo a mano, sin poder
+probarlo. Mientras tanto, KernelSU-Next ya trae desmontaje de módulos por
+app (*kernel umount*) y ocultación de SELinux desde el manager.
 
 ## Lo de POX que NO se portó a esta rama
 

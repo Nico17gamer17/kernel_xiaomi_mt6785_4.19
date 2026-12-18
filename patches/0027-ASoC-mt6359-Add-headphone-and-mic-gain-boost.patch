@@ -1,0 +1,237 @@
+From a8a7079891c10d0e6c6233c408b91188105cf947 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 02:25:23 +0000
+Subject: [PATCH 27/29] ASoC: mt6359: Add headphone and mic gain boost
+
+Extra analog gain on top of what the audio HAL requests, kept inside the
+codec's own control range (headphones up to +8 dB, mic PGA up to 4 steps
+of 6 dB). Wire /proc/perfmgr headphone_gain and mic_gain to it. Also fix
+an off-by-one in the mic PGA index check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../mediatek/performance/gaming_mode_compat.c |  22 +++-
+ sound/soc/codecs/mt6359.c                     | 119 +++++++++++++++++-
+ 2 files changed, 133 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/misc/mediatek/performance/gaming_mode_compat.c b/drivers/misc/mediatek/performance/gaming_mode_compat.c
+index 7d29cb0ff..c23836123 100644
+--- a/drivers/misc/mediatek/performance/gaming_mode_compat.c
++++ b/drivers/misc/mediatek/performance/gaming_mode_compat.c
+@@ -94,7 +94,6 @@ int pox_battery_status_get(char *buf, size_t size)
+ int pox_battery_bypass_get(void) { return mtk_chg_ctl_bypass_get(); }
+ void pox_battery_bypass_set(int v) { mtk_chg_ctl_bypass_set(v); }
+ 
+-POX_STORE_RW_INT(headphone_gain, 0)
+ /*
+  * wakelock_blocker: FUNCTIONAL enable flag of the blocker in
+  * drivers/base/power/wakeup.c. Which wakelocks it blocks is set in
+@@ -111,7 +110,6 @@ void pox_wakelock_blocker_set(int v) { wakelock_blocker_set_enabled(v); }
+  */
+ POX_STORE_RW_VOID(pd_min_watt, 5)
+ POX_STORE_RW_VOID(pd_max_watt, 18)
+-POX_STORE_RW_INT(mic_gain, 0)
+ POX_STORE_RW_INT(active_mic, 0)
+ POX_STORE_RW_VOID(dynamic_fsync, 0)
+ 
+@@ -222,3 +220,23 @@ int pox_vibrator_strength_get(void)
+ #else
+ POX_STORE_RW_INT(vibrator_strength, 0)
+ #endif
++
++/*
++ * headphone_gain (0..8 dB) / mic_gain (0..4 PGA steps of 6 dB): FUNCTIONAL
++ * "sound control" on the MT6359 codec. Extra analog gain on top of what the
++ * audio HAL requests, kept inside the codec's own control range; applied at
++ * the next volume change or headphone/mic power-up.
++ */
++#if IS_ENABLED(CONFIG_SND_SOC_MT6359)
++extern int mt6359_set_hp_boost(int db);
++extern int mt6359_get_hp_boost(void);
++extern int mt6359_set_mic_boost(int steps);
++extern int mt6359_get_mic_boost(void);
++int pox_headphone_gain_set(int v) { return mt6359_set_hp_boost(v); }
++int pox_headphone_gain_get(void) { return mt6359_get_hp_boost(); }
++int pox_mic_gain_set(int v) { return mt6359_set_mic_boost(v); }
++int pox_mic_gain_get(void) { return mt6359_get_mic_boost(); }
++#else
++POX_STORE_RW_INT(headphone_gain, 0)
++POX_STORE_RW_INT(mic_gain, 0)
++#endif
+diff --git a/sound/soc/codecs/mt6359.c b/sound/soc/codecs/mt6359.c
+index fd5da6c28..53c186165 100644
+--- a/sound/soc/codecs/mt6359.c
++++ b/sound/soc/codecs/mt6359.c
+@@ -933,6 +933,79 @@ static int dl_pga_set(struct snd_kcontrol *kcontrol,
+ 	return 0;
+ }
+ 
++/*
++ * /proc/perfmgr headphone_gain / mic_gain ("sound control"): extra analog
++ * gain on top of what the audio HAL requests. It is applied where the HAL
++ * sets the gain (the mixer handlers) and to ana_gain, which the driver's
++ * own power-up sequences use, so no register is written outside the normal
++ * sequences. The result never leaves the range the controls already allow:
++ * headphone index >= DL_GAIN_8DB (+8 dB), mic PGA index <= 4 (24 dB).
++ */
++#define MT6359_HP_BOOST_MAX	8	/* dB, 1 dB per HP gain step */
++#define MT6359_MIC_PGA_MAX	4	/* "24Db", last ul_pga_gain entry */
++
++static struct mt6359_priv *mt6359_boost_priv;
++static int mt6359_hp_boost;
++static int mt6359_mic_boost;
++static int mt6359_hp_req[2] = { -1, -1 };	/* HAL-requested L/R index */
++static int mt6359_mic_req[3] = { -1, -1, -1 };	/* HAL-requested PGA1..3 */
++
++static int mt6359_hp_eff(int req)
++{
++	return max(req - READ_ONCE(mt6359_hp_boost), (int)DL_GAIN_8DB);
++}
++
++static int mt6359_mic_eff(int req)
++{
++	return min(req + READ_ONCE(mt6359_mic_boost), MT6359_MIC_PGA_MAX);
++}
++
++/* Takes effect at the next volume change or headphone/mic power-up */
++int mt6359_set_hp_boost(int db)
++{
++	struct mt6359_priv *priv = mt6359_boost_priv;
++
++	WRITE_ONCE(mt6359_hp_boost, clamp(db, 0, MT6359_HP_BOOST_MAX));
++	if (priv) {
++		if (mt6359_hp_req[0] >= 0)
++			priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL] =
++				mt6359_hp_eff(mt6359_hp_req[0]);
++		if (mt6359_hp_req[1] >= 0)
++			priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR] =
++				mt6359_hp_eff(mt6359_hp_req[1]);
++	}
++	return 0;
++}
++EXPORT_SYMBOL(mt6359_set_hp_boost);
++
++int mt6359_get_hp_boost(void)
++{
++	return READ_ONCE(mt6359_hp_boost);
++}
++EXPORT_SYMBOL(mt6359_get_hp_boost);
++
++int mt6359_set_mic_boost(int steps)
++{
++	struct mt6359_priv *priv = mt6359_boost_priv;
++	int i;
++
++	WRITE_ONCE(mt6359_mic_boost, clamp(steps, 0, MT6359_MIC_PGA_MAX));
++	if (priv) {
++		for (i = 0; i < 3; i++)
++			if (mt6359_mic_req[i] >= 0)
++				priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP1 + i] =
++					mt6359_mic_eff(mt6359_mic_req[i]);
++	}
++	return 0;
++}
++EXPORT_SYMBOL(mt6359_set_mic_boost);
++
++int mt6359_get_mic_boost(void)
++{
++	return READ_ONCE(mt6359_mic_boost);
++}
++EXPORT_SYMBOL(mt6359_get_mic_boost);
++
+ static int mt6359_put_volsw(struct snd_kcontrol *kcontrol,
+ 			    struct snd_ctl_elem_value *ucontrol)
+ {
+@@ -952,10 +1025,22 @@ static int mt6359_put_volsw(struct snd_kcontrol *kcontrol,
+ 	switch (mc->reg) {
+ 	case MT6359_ZCD_CON2:
+ 		regmap_read(priv->regmap, MT6359_ZCD_CON2, &reg);
++		mt6359_hp_req[0] = (reg >> RG_AUDHPLGAIN_SFT) & RG_AUDHPLGAIN_MASK;
++		mt6359_hp_req[1] = (reg >> RG_AUDHPRGAIN_SFT) & RG_AUDHPRGAIN_MASK;
+ 		priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL] =
+-			(reg >> RG_AUDHPLGAIN_SFT) & RG_AUDHPLGAIN_MASK;
++			mt6359_hp_eff(mt6359_hp_req[0]);
+ 		priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR] =
+-			(reg >> RG_AUDHPRGAIN_SFT) & RG_AUDHPRGAIN_MASK;
++			mt6359_hp_eff(mt6359_hp_req[1]);
++		if (READ_ONCE(mt6359_hp_boost)) {
++			regmap_update_bits(priv->regmap, MT6359_ZCD_CON2,
++				(RG_AUDHPLGAIN_MASK << RG_AUDHPLGAIN_SFT) |
++				(RG_AUDHPRGAIN_MASK << RG_AUDHPRGAIN_SFT),
++				(priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL] <<
++				 RG_AUDHPLGAIN_SFT) |
++				(priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR] <<
++				 RG_AUDHPRGAIN_SFT));
++			regmap_read(priv->regmap, MT6359_ZCD_CON2, &reg);
++		}
+ 		break;
+ 	case MT6359_ZCD_CON1:
+ 		regmap_read(priv->regmap, MT6359_ZCD_CON1, &reg);
+@@ -971,18 +1056,33 @@ static int mt6359_put_volsw(struct snd_kcontrol *kcontrol,
+ 		break;
+ 	case MT6359_AUDENC_ANA_CON0:
+ 		regmap_read(priv->regmap, MT6359_AUDENC_ANA_CON0, &reg);
++		mt6359_mic_req[0] = (reg >> RG_AUDPREAMPLGAIN_SFT) & RG_AUDPREAMPLGAIN_MASK;
+ 		priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP1] =
+-			(reg >> RG_AUDPREAMPLGAIN_SFT) & RG_AUDPREAMPLGAIN_MASK;
++			mt6359_mic_eff(mt6359_mic_req[0]);
++		if (READ_ONCE(mt6359_mic_boost))
++			regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON0,
++				RG_AUDPREAMPLGAIN_MASK << RG_AUDPREAMPLGAIN_SFT,
++				priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP1] << RG_AUDPREAMPLGAIN_SFT);
+ 		break;
+ 	case MT6359_AUDENC_ANA_CON1:
+ 		regmap_read(priv->regmap, MT6359_AUDENC_ANA_CON1, &reg);
++		mt6359_mic_req[1] = (reg >> RG_AUDPREAMPRGAIN_SFT) & RG_AUDPREAMPRGAIN_MASK;
+ 		priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP2] =
+-			(reg >> RG_AUDPREAMPRGAIN_SFT) & RG_AUDPREAMPRGAIN_MASK;
++			mt6359_mic_eff(mt6359_mic_req[1]);
++		if (READ_ONCE(mt6359_mic_boost))
++			regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON1,
++				RG_AUDPREAMPRGAIN_MASK << RG_AUDPREAMPRGAIN_SFT,
++				priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP2] << RG_AUDPREAMPRGAIN_SFT);
+ 		break;
+ 	case MT6359_AUDENC_ANA_CON2:
+ 		regmap_read(priv->regmap, MT6359_AUDENC_ANA_CON2, &reg);
++		mt6359_mic_req[2] = (reg >> RG_AUDPREAMP3GAIN_SFT) & RG_AUDPREAMP3GAIN_MASK;
+ 		priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP3] =
+-			(reg >> RG_AUDPREAMP3GAIN_SFT) & RG_AUDPREAMP3GAIN_MASK;
++			mt6359_mic_eff(mt6359_mic_req[2]);
++		if (READ_ONCE(mt6359_mic_boost))
++			regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON2,
++				RG_AUDPREAMP3GAIN_MASK << RG_AUDPREAMP3GAIN_SFT,
++				priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP3] << RG_AUDPREAMP3GAIN_SFT);
+ 
+ 		break;
+ 	}
+@@ -1065,11 +1165,17 @@ static int ul_pga_set(struct snd_kcontrol *kcontrol,
+ 	unsigned int id = kcontrol->id.device;
+ 
+ 	dev_info(priv->dev, "%s(), id %d, index %d\n", __func__, id, index);
+-	if (index > ARRAY_SIZE(ul_pga_gain)) {
++	if (index < 0 || index >= ARRAY_SIZE(ul_pga_gain)) {
+ 		dev_warn(priv->dev, "return -EINVAL\n");
+ 		return -EINVAL;
+ 	}
+ 
++	if (id >= AUDIO_ANALOG_VOLUME_MICAMP1 &&
++	    id <= AUDIO_ANALOG_VOLUME_MICAMP3) {
++		mt6359_mic_req[id - AUDIO_ANALOG_VOLUME_MICAMP1] = index;
++		index = mt6359_mic_eff(index);
++	}
++
+ 	switch (id) {
+ 	case AUDIO_ANALOG_VOLUME_MICAMP1:
+ 		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON0,
+@@ -6753,6 +6859,7 @@ static int mt6359_codec_probe(struct snd_soc_component *cmpnt)
+ 	priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP1] = 3;
+ 	priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP2] = 3;
+ 	priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP3] = 3;
++	mt6359_boost_priv = priv;
+ 
+ 	priv->hp_current_calibrate_val = get_hp_current_calibrate_val(priv);
+ 
+-- 
+2.43.0
+

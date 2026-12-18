@@ -1,0 +1,143 @@
+From a10cc34963874ee0b934c73d0273a5254af6a2d8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 02:25:23 +0000
+Subject: [PATCH 26/29] power: mtk_battery: Add /sys/kernel/battery_info
+
+Read-only nodes for battery apps and scripts: cycle_count, health
+(aging factor), capacity_full_mah, capacity_design_mah, current_ma,
+voltage_mv, temp and soc, read straight from the fuel gauge.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../supply/mediatek/battery/mtk_battery.c     | 114 ++++++++++++++++++
+ 1 file changed, 114 insertions(+)
+
+diff --git a/drivers/power/supply/mediatek/battery/mtk_battery.c b/drivers/power/supply/mediatek/battery/mtk_battery.c
+index 43e04e8ab..6f1bc1cd3 100644
+--- a/drivers/power/supply/mediatek/battery/mtk_battery.c
++++ b/drivers/power/supply/mediatek/battery/mtk_battery.c
+@@ -4505,6 +4505,120 @@ static void __exit battery_exit(void)
+ 
+ }
+ module_init(battery_init);
++
++/*
++ * /sys/kernel/battery_info: read-only fuel gauge data, using the same
++ * sources and unit conversions as the power_supply properties above:
++ * algo_qmax is in 0.1 mAh, aging_factor in 0.01 % (10000 = 100 %),
++ * gauge current in 0.1 mA. Design capacity matches CHARGE_FULL_DESIGN.
++ */
++#define BATINFO_DESIGN_MAH	4500
++
++static ssize_t cycle_count_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", gm.bat_cycle);
++}
++
++static ssize_t health_show(struct kobject *kobj,
++			   struct kobj_attribute *attr, char *buf)
++{
++	int aging = gm.aging_factor;
++
++	if (aging <= 0)
++		return scnprintf(buf, PAGE_SIZE, "unknown\n");
++	return scnprintf(buf, PAGE_SIZE, "%d.%02d\n",
++			 aging / 100, aging % 100);
++}
++
++static ssize_t capacity_full_mah_show(struct kobject *kobj,
++				      struct kobj_attribute *attr, char *buf)
++{
++	s64 full;
++
++	if (gm.algo_qmax <= 0 || gm.aging_factor <= 0)
++		return scnprintf(buf, PAGE_SIZE, "unknown\n");
++	full = div_s64((s64)gm.algo_qmax * gm.aging_factor, 100000);
++	return scnprintf(buf, PAGE_SIZE, "%lld\n", full);
++}
++
++static ssize_t capacity_design_mah_show(struct kobject *kobj,
++					struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", BATINFO_DESIGN_MAH);
++}
++
++/* Same sign convention as POWER_SUPPLY_PROP_CURRENT_NOW */
++static ssize_t current_ma_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	int fgcurrent = 0;
++	bool charging;
++
++	charging = gauge_get_current(&fgcurrent);
++	if (!charging)
++		fgcurrent = 0 - fgcurrent;
++	return scnprintf(buf, PAGE_SIZE, "%d\n", -fgcurrent / 10);
++}
++
++static ssize_t voltage_mv_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", battery_get_bat_voltage());
++}
++
++static ssize_t temp_show(struct kobject *kobj,
++			 struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", battery_get_bat_temperature());
++}
++
++static ssize_t soc_show(struct kobject *kobj,
++			struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", battery_get_uisoc());
++}
++
++static struct kobj_attribute batinfo_cycle_attr = __ATTR_RO(cycle_count);
++static struct kobj_attribute batinfo_health_attr = __ATTR_RO(health);
++static struct kobj_attribute batinfo_full_attr = __ATTR_RO(capacity_full_mah);
++static struct kobj_attribute batinfo_design_attr =
++	__ATTR_RO(capacity_design_mah);
++static struct kobj_attribute batinfo_current_attr = __ATTR_RO(current_ma);
++static struct kobj_attribute batinfo_voltage_attr = __ATTR_RO(voltage_mv);
++static struct kobj_attribute batinfo_temp_attr = __ATTR_RO(temp);
++static struct kobj_attribute batinfo_soc_attr = __ATTR_RO(soc);
++
++static struct attribute *batinfo_attrs[] = {
++	&batinfo_cycle_attr.attr,
++	&batinfo_health_attr.attr,
++	&batinfo_full_attr.attr,
++	&batinfo_design_attr.attr,
++	&batinfo_current_attr.attr,
++	&batinfo_voltage_attr.attr,
++	&batinfo_temp_attr.attr,
++	&batinfo_soc_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group batinfo_group = {
++	.attrs = batinfo_attrs,
++};
++
++static int __init battery_info_init(void)
++{
++	struct kobject *kobj;
++
++	kobj = kobject_create_and_add("battery_info", kernel_kobj);
++	if (!kobj)
++		return -ENOMEM;
++	if (sysfs_create_group(kobj, &batinfo_group)) {
++		kobject_put(kobj);
++		return -ENOMEM;
++	}
++	return 0;
++}
++late_initcall(battery_info_init);
+ module_exit(battery_exit);
+ 
+ MODULE_AUTHOR("Weiching Lin");
+-- 
+2.43.0
+

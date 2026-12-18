@@ -1,0 +1,142 @@
+From 4ffb63103df3da965428479d5b80c7d786d06977 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 02:16:54 +0000
+Subject: [PATCH 25/29] build: Add -O3 and Cortex-A55 tuning options, zram lz4,
+ block WBT
+
+- CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3 (clang only, depends on
+  CC_OPTIMIZE_FOR_PERFORMANCE so existing #ifdefs keep working): build
+  with -O3 and run the LTO optimizer at --lto-O3.
+- CONFIG_ARM64_TUNE_CORTEX_A55 (clang only): -mcpu=cortex-a55, i.e.
+  ARMv8.2-A plus the A55 scheduling model. Every instruction it enables
+  is also implemented by Cortex-A76, so it is safe on MT6785 (2x A76 +
+  6x A55).
+- zram: default compressor lz4 instead of lzo-rle (much faster
+  decompression); userspace can still pick another algorithm.
+- begonia: enable both options plus CONFIG_BLK_WBT/CONFIG_BLK_WBT_MQ.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ Makefile                                 |  6 ++++++
+ arch/arm64/Kconfig                       | 11 +++++++++++
+ arch/arm64/Makefile                      |  4 ++++
+ arch/arm64/configs/vendor/begonia.config |  7 +++++++
+ drivers/block/zram/zram_drv.c            |  3 ++-
+ init/Kconfig                             | 10 ++++++++++
+ 6 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 33a62da1f..6b26df22b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -710,6 +710,8 @@ KBUILD_CFLAGS	+= $(call cc-disable-warning, address-of-packed-member)
+ 
+ ifdef CONFIG_CC_OPTIMIZE_FOR_SIZE
+ KBUILD_CFLAGS   += -Os
++else ifdef CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3
++KBUILD_CFLAGS   += -O3
+ else
+ KBUILD_CFLAGS   += -O2
+ endif
+@@ -874,6 +876,10 @@ lto-clang-flags += -fvisibility=default $(call cc-option, -fsplit-lto-unit)
+ # Limit inlining across translation units to reduce binary size
+ LD_FLAGS_LTO_CLANG := -mllvm -import-instr-limit=5
+ 
++ifdef CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3
++LD_FLAGS_LTO_CLANG += --lto-O3
++endif
++
+ KBUILD_LDFLAGS += $(LD_FLAGS_LTO_CLANG)
+ KBUILD_LDFLAGS_MODULE += $(LD_FLAGS_LTO_CLANG)
+ 
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 4ea38a1b9..f2e469d1f 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -327,6 +327,17 @@ endmenu
+ 
+ menu "Kernel Features"
+ 
++config ARM64_TUNE_CORTEX_A55
++	bool "Tune code generation for Cortex-A55/A76 (ARMv8.2-A) SoCs"
++	depends on CC_IS_CLANG
++	help
++	  Build with -mcpu=cortex-a55: ARMv8.2-A instructions plus the
++	  Cortex-A55 scheduling model. Every instruction it enables is also
++	  implemented by Cortex-A76, so it is safe on A76+A55 big.LITTLE
++	  SoCs such as MT6785 (Helio G90T). Do not enable it for older
++	  ARMv8.0 cores (e.g. Cortex-A53/A73).
++
++
+ menu "ARM errata workarounds via the alternatives framework"
+ 
+ config ARM64_ERRATUM_826319
+diff --git a/arch/arm64/Makefile b/arch/arm64/Makefile
+index 49248c615..e2435d0be 100644
+--- a/arch/arm64/Makefile
++++ b/arch/arm64/Makefile
+@@ -49,6 +49,10 @@ $(warning Detected assembler with broken .inst; disassembly will be unreliable)
+ endif
+ 
+ KBUILD_CFLAGS	+= -mgeneral-regs-only $(compat_vdso) $(cc_has_k_constraint)
++
++ifeq ($(CONFIG_ARM64_TUNE_CORTEX_A55),y)
++KBUILD_CFLAGS	+= -mcpu=cortex-a55
++endif
+ KBUILD_CFLAGS	+= -fno-asynchronous-unwind-tables
+ KBUILD_CFLAGS	+= $(call cc-disable-warning, psabi)
+ KBUILD_AFLAGS	+= $(compat_vdso)
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index 51629796f..a564b3b95 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -150,3 +150,10 @@ CONFIG_DEFAULT_BBR=y
+ # pox-imei-fixer: build md_patcher.ko for this kernel
+ CONFIG_POX_MD_PATCHER=m
+ 
++# Performance: -O3 (+ LTO at O3) and ARMv8.2/Cortex-A55 code generation
++CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3=y
++CONFIG_ARM64_TUNE_CORTEX_A55=y
++
++# Block: writeback throttling keeps reads responsive under heavy writes
++CONFIG_BLK_WBT=y
++CONFIG_BLK_WBT_MQ=y
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index f368d279a..5c3d27e84 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -41,7 +41,8 @@ static DEFINE_IDR(zram_index_idr);
+ static DEFINE_MUTEX(zram_index_mutex);
+ 
+ static int zram_major;
+-static const char *default_compressor = "lzo-rle";
++/* lz4: much faster decompression than lzo-rle, for snappier swap-in */
++static const char *default_compressor = "lz4";
+ 
+ /* Module params (documentation at end) */
+ static unsigned int num_devices = 1;
+diff --git a/init/Kconfig b/init/Kconfig
+index dd3ed3a88..96df92625 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1270,6 +1270,16 @@ config CC_OPTIMIZE_FOR_SIZE
+ 
+ endchoice
+ 
++config CC_OPTIMIZE_FOR_PERFORMANCE_O3
++	bool "Use -O3 instead of -O2"
++	depends on CC_OPTIMIZE_FOR_PERFORMANCE && CC_IS_CLANG
++	help
++	  Build with "-O3" (and, with Clang LTO, run the link-time optimizer
++	  at level 3 too) for slightly faster code at the cost of a larger
++	  kernel image.
++
++	  If unsure, say N.
++
+ config HAVE_LD_DEAD_CODE_DATA_ELIMINATION
+ 	bool
+ 	help
+-- 
+2.43.0
+
