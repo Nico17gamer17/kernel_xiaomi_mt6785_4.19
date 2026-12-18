@@ -1,0 +1,59 @@
+From b4de23c745e79b21a791ce37b78578cc7e90b0b2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 15:02:39 +0000
+Subject: [PATCH] disp: mt6785: Report the overclocked rate through
+ GET_SUPPORTED_FPS
+
+The MediaTek composer queries DISP_IOCTL_GET_SUPPORTED_FPS at start to
+build its display mode and falls back to 60 Hz when it fails, which it
+always does here because ARR is disabled. With the refresh overclock
+active, report it as the only supported level, and accept a
+SET_VSYNC_FPS request for that same rate as a no-op.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../video/mt6785/videox/primary_display.c     | 20 +++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+index 11ebd3534..e25cb0530 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
++++ b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+@@ -8507,6 +8507,13 @@ unsigned int primary_display_force_get_vsync_fps(void/*int need_lock*/)
+ int primary_display_force_set_vsync_fps(unsigned int fps, unsigned int scenario)
+ {
+ 	int ret = 0;
++
++	/* The composer confirming the overclocked rate: already running it */
++	if (READ_ONCE(disp_oc_fps) > 60 && fps == READ_ONCE(disp_oc_fps)) {
++		DISPMSG("%s,display_oc: %u fps already set\n", __func__, fps);
++		return 0;
++	}
++
+ 	_primary_path_lock(__func__);
+ 
+ 	if (pgc->state == DISP_SLEPT) {
+@@ -10418,6 +10425,19 @@ int primary_display_get_dynamic_fps_info(
+ 	unsigned int i = 0;
+ 	unsigned int tmp_fps_levl = 0;
+ 
++	/*
++	 * Refresh overclock active: the composer builds its display mode
++	 * from this list (and falls back to 60 Hz when it fails), so report
++	 * the real rate as the only level.
++	 */
++	if (READ_ONCE(disp_oc_fps) > 60) {
++		fps_levels->fps_level_num = 1;
++		fps_levels->fps_levels[0] = READ_ONCE(disp_oc_fps);
++		DISPMSG("%s,display_oc: report %u fps\n", __func__,
++			fps_levels->fps_levels[0]);
++		return 0;
++	}
++
+ 	if (!primary_display_is_support_ARR()) {
+ 		DISPCHECK("%s,not support arr!\n", __func__);
+ 		return -1;
+-- 
+2.43.0
+
