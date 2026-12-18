@@ -46,6 +46,7 @@ compila `Image.gz-dtb` + módulos.
 | **0032** ⚠️ | Overclock: informa a Android del refresco real (si se aplica antes de que arranque la interfaz, con el módulo `display_oc` v2 en `post-fs-data`) |
 | **0033** ⚠️ | Overclock: informa también del refresco por `DISP_IOCTL_GET_VSYNC_FPS` (la otra vía por la que el compositor de MediaTek pregunta los Hz) |
 | **0034** ⚠️ | Overclock: el compositor de MediaTek construye su modo de pantalla con `DISP_IOCTL_GET_SUPPORTED_FPS` (y cae a 60 Hz si falla, como pasaba siempre sin ARR). Con el overclock activo ahora devuelve el refresco real |
+| **0035** ⚠️ | Overclock: rellena también `vsyncFPS` en `MTKFB_GET_DISPLAY_IF_INFORMATION` (stock lo deja a 0, que el compositor toma como 60 Hz) |
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 

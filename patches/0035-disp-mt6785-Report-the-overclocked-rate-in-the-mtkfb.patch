@@ -1,0 +1,94 @@
+From bd24c9f432aa13c1ef34387657a50b13b247cb1c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 16:49:35 +0000
+Subject: [PATCH] disp: mt6785: Report the overclocked rate in the mtkfb
+ display info
+
+MTKFB_GET_DISPLAY_IF_INFORMATION never fills in vsyncFPS (it stays 0,
+which the composer treats as 60 Hz). With the refresh overclock active,
+report it there too, for the native and compat ioctls, and log once
+when the composer reads it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../misc/mediatek/video/mt6785/videox/mtkfb.c    | 16 ++++++++++++++++
+ .../video/mt6785/videox/primary_display.c        |  8 ++++++++
+ .../video/mt6785/videox/primary_display.h        |  1 +
+ 3 files changed, 25 insertions(+)
+
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/mtkfb.c b/drivers/misc/mediatek/video/mt6785/videox/mtkfb.c
+index 5c787b3f5..03b83dd29 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/mtkfb.c
++++ b/drivers/misc/mediatek/video/mt6785/videox/mtkfb.c
+@@ -167,6 +167,20 @@ bool is_ipoh_bootup;
+ struct fb_info *mtkfb_fbi;
+ struct fb_overlay_layer fb_layer_context;
+ struct mtk_dispif_info dispif_info[MTKFB_MAX_DISPLAY_COUNT];
++
++/*
++ * vsyncFPS is never filled in here (stock leaves it 0, which the composer
++ * treats as 60 Hz). With the refresh overclock active, report it.
++ */
++static void mtkfb_fill_oc_fps(struct mtk_dispif_info *info)
++{
++	unsigned int fps = primary_display_oc_fps();
++
++	if (!fps)
++		return;
++	info->vsyncFPS = fps * 100;
++	pr_info_once("[DISP]mtkfb display_oc: if_info %u fps\n", fps);
++}
+ unsigned int FB_LAYER = 2;
+ bool is_early_suspended = FALSE;
+ atomic_t OverlaySettingDirtyFlag = ATOMIC_INIT(0);
+@@ -1123,6 +1137,7 @@ static int mtkfb_ioctl(struct fb_info *info, unsigned int cmd,
+ 				    primary_display_get_original_height();
+ 			dispif_info[displayid].displayMode =
+ 				    primary_display_is_video_mode() ? 0 : 1;
++			mtkfb_fill_oc_fps(&dispif_info[displayid]);
+ 		} else {
+ 			DISP_PR_ERR(
+ 				"information for displayid: %d is not available now\n",
+@@ -1604,6 +1619,7 @@ static int mtkfb_compat_ioctl(struct fb_info *info, unsigned int cmd,
+ 					primary_display_get_original_height();
+ 			dispif_info[displayid].displayMode =
+ 					primary_display_is_video_mode() ? 0 : 1;
++			mtkfb_fill_oc_fps(&dispif_info[displayid]);
+ 		} else {
+ 			DISP_PR_INFO(
+ 				"information for displayid: %d is not available now\n",
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+index e25cb0530..22b61ef86 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
++++ b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+@@ -9134,6 +9134,14 @@ static const struct attribute_group disp_oc_group = {
+ 	.attrs = disp_oc_attrs,
+ };
+ 
++/* Overclocked refresh rate in Hz, or 0 when running the stock rate */
++unsigned int primary_display_oc_fps(void)
++{
++	unsigned int fps = READ_ONCE(disp_oc_fps);
++
++	return fps > 60 ? fps : 0;
++}
++
+ static int __init disp_oc_init(void)
+ {
+ 	struct kobject *kobj;
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/primary_display.h b/drivers/misc/mediatek/video/mt6785/videox/primary_display.h
+index aeb329bad..7e6c4ec4e 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/primary_display.h
++++ b/drivers/misc/mediatek/video/mt6785/videox/primary_display.h
+@@ -415,6 +415,7 @@ int primary_display_config_input_multiple(struct disp_session_input_config
+ 					  *session_input);
+ int primary_display_frame_cfg(struct disp_frame_cfg_t *cfg);
+ unsigned int primary_display_force_get_vsync_fps(void);
++unsigned int primary_display_oc_fps(void);
+ int primary_display_force_set_vsync_fps(unsigned int fps,
+ 					unsigned int scenario);
+ unsigned int primary_display_get_fps(void);
+-- 
+2.43.0
+
