@@ -1,0 +1,84 @@
+From 0e9f0933fe39fb5c8f54d3e3bbf3ecb1b6bd9ecf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 17:07:45 +0000
+Subject: [PATCH] disp: mt6785: Advertise the overclocked rate as the composer
+ display mode
+
+The MediaTek composer only builds its display mode table from
+DISP_IOCTL_GET_MULTI_CONFIGS when the display caps advertise
+DISP_FEATURE_DYNFPS; otherwise the table stays empty and it reports
+60 Hz to SurfaceFlinger. Without CONFIG_MTK_HIGH_FRAME_RATE, and only
+while the refresh overclock is active, advertise DYNFPS and answer
+GET_MULTI_CONFIGS with a single mode at the overclocked rate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../video/mt6785/videox/mtk_disp_mgr.c        | 37 +++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/mtk_disp_mgr.c b/drivers/misc/mediatek/video/mt6785/videox/mtk_disp_mgr.c
+index 4ea2be76b..df8bc0ae4 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/mtk_disp_mgr.c
++++ b/drivers/misc/mediatek/video/mt6785/videox/mtk_disp_mgr.c
+@@ -1270,6 +1270,16 @@ int _ioctl_get_display_caps(unsigned long arg)
+ 		caps_info.disp_feature |= DISP_FEATURE_DYNFPS;
+ 		DISPMSG("%s,support DynFPS feature\n", __func__);
+ 	}
++#else
++	/*
++	 * Refresh overclock: the composer only takes its display mode from
++	 * DISP_IOCTL_GET_MULTI_CONFIGS when DYNFPS is advertised; otherwise
++	 * it assumes 60 Hz. Advertise a single mode at the real rate.
++	 */
++	if (primary_display_oc_fps()) {
++		caps_info.disp_feature |= DISP_FEATURE_DYNFPS;
++		DISPMSG("%s,display_oc: advertise DynFPS\n", __func__);
++	}
+ #endif
+ 	if (copy_to_user(argp, &caps_info, sizeof(caps_info))) {
+ 		DISP_PR_ERR("[FB] copy_to_user failed! line:%d\n", __LINE__);
+@@ -1634,6 +1644,30 @@ int _ioctl_get_multi_configs(unsigned long arg)
+ 
+ }
+ /*--------------------------DynFPS end-------------------*/
++#else
++/* Refresh overclock: one display mode at the overclocked rate */
++static int _ioctl_get_oc_multi_configs(unsigned long arg)
++{
++	void __user *argp = (void __user *)arg;
++	struct multi_configs cfgs;
++	unsigned int fps = primary_display_oc_fps();
++
++	if (!fps)
++		return -EINVAL;
++
++	memset(&cfgs, 0, sizeof(cfgs));
++	cfgs.config_num = 1;
++	cfgs.dyn_cfgs[0].vsyncFPS = fps * 100;
++	cfgs.dyn_cfgs[0].vact_timing_fps = fps * 100;
++	cfgs.dyn_cfgs[0].width = primary_display_get_width();
++	cfgs.dyn_cfgs[0].height = primary_display_get_height();
++	DISPMSG("%s,display_oc: 1 config %ux%u@%u\n", __func__,
++		cfgs.dyn_cfgs[0].width, cfgs.dyn_cfgs[0].height, fps);
++
++	if (copy_to_user(argp, &cfgs, sizeof(cfgs)))
++		return -EFAULT;
++	return 0;
++}
+ #endif
+ 
+ 
+@@ -1764,6 +1798,9 @@ long mtk_disp_mgr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ #ifdef CONFIG_MTK_HIGH_FRAME_RATE
+ 	case DISP_IOCTL_GET_MULTI_CONFIGS:
+ 		return _ioctl_get_multi_configs(arg);
++#else
++	case DISP_IOCTL_GET_MULTI_CONFIGS:
++		return _ioctl_get_oc_multi_configs(arg);
+ #endif
+ 	case DISP_IOCTL_AAL_EVENTCTL:
+ 	case DISP_IOCTL_AAL_GET_HIST:
+-- 
+2.43.0
+

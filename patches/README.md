@@ -47,6 +47,7 @@ compila `Image.gz-dtb` + módulos.
 | **0033** ⚠️ | Overclock: informa también del refresco por `DISP_IOCTL_GET_VSYNC_FPS` (la otra vía por la que el compositor de MediaTek pregunta los Hz) |
 | **0034** ⚠️ | Overclock: el compositor de MediaTek construye su modo de pantalla con `DISP_IOCTL_GET_SUPPORTED_FPS` (y cae a 60 Hz si falla, como pasaba siempre sin ARR). Con el overclock activo ahora devuelve el refresco real |
 | **0035** ⚠️ | Overclock: rellena también `vsyncFPS` en `MTKFB_GET_DISPLAY_IF_INFORMATION` (stock lo deja a 0, que el compositor toma como 60 Hz) |
+| **0036** ⚠️ | Overclock: **la clave**. El compositor de MediaTek solo lee sus modos de pantalla (`GET_MULTI_CONFIGS`) si el kernel anuncia `DISP_FEATURE_DYNFPS`; si no, usa 60 Hz. Con el overclock activo se anuncia y se responde con un único modo al refresco real |
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
