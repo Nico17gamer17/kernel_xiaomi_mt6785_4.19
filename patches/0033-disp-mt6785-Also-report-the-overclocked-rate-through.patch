@@ -1,0 +1,34 @@
+From 74d54b2aa3cc23e2c75ec9684ad8a10f05fb7b3a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 14:35:23 +0000
+Subject: [PATCH] disp: mt6785: Also report the overclocked rate through
+ GET_VSYNC_FPS
+
+The composer can query the vsync rate with DISP_IOCTL_GET_VSYNC_FPS
+(primary_display_force_get_vsync_fps(), fixed 60 or the ARR rate) as
+well as get_info. Return the refresh overclock there too when active.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/misc/mediatek/video/mt6785/videox/primary_display.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+index c552d985e..11ebd3534 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
++++ b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+@@ -8474,6 +8474,10 @@ int primary_display_force_set_fps(unsigned int keep, unsigned int skip)
+ unsigned int primary_display_force_get_vsync_fps(void/*int need_lock*/)
+ {
+ 	unsigned int _vsync_fps = 60;
++
++	/* Refresh overclock active: that is the real vsync rate */
++	if (READ_ONCE(disp_oc_fps) > 60)
++		return READ_ONCE(disp_oc_fps);
+ #if 0
+ 	if (primary_display_is_idle()) {
+ 		DISPMSG("%s=50, currently it is idle\n", __func__);
+-- 
+2.43.0
+
