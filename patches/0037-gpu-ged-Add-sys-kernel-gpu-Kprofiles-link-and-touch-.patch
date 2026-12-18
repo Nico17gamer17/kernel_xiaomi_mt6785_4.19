@@ -1,0 +1,712 @@
+From bed1c6439fa4c84611528cabda8fad28fccc14d8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 18:26:55 +0000
+Subject: [PATCH] gpu: ged: Add /sys/kernel/gpu, Kprofiles link and touch boost
+
+Add a small GPU control layer on top of GED DVFS:
+
+- /sys/kernel/gpu with the node names kernel managers expect:
+  gpu_model, gpu_busy, gpu_clock, gpu_freq_table, gpu_min_clock,
+  gpu_max_clock (MHz, snapped to the OPP table), gpu_governor and
+  gpu_available_governor.
+- Kprofiles link: battery mode caps the GPU (720 MHz by default),
+  performance mode raises the floor (520 MHz by default).
+- Touch boost: an input handler raises the floor (570 MHz) for 150 ms
+  after touchscreen activity; skipped in Kprofiles battery mode.
+
+All requests are arbitrated (highest floor, lowest ceiling, ceiling
+wins) and applied through GED's custom boost/upbound hooks, so GED's
+thermal limit still overrides them. Level 2 is avoided as a floor since
+GED treats it as "no boost".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/gpu/mediatek/ged/Makefile          |   1 +
+ drivers/gpu/mediatek/ged/src/ged_gpu_ctl.c | 631 +++++++++++++++++++++
+ drivers/gpu/mediatek/ged/src/ged_main.c    |   7 +
+ 3 files changed, 639 insertions(+)
+ create mode 100644 drivers/gpu/mediatek/ged/src/ged_gpu_ctl.c
+
+diff --git a/drivers/gpu/mediatek/ged/Makefile b/drivers/gpu/mediatek/ged/Makefile
+index 60683d920..9f4bfdc46 100644
+--- a/drivers/gpu/mediatek/ged/Makefile
++++ b/drivers/gpu/mediatek/ged/Makefile
+@@ -611,4 +611,5 @@ ged-y += \
+     src/ged_ge.o \
+     src/ged_dvfs.o \
+     src/ged_gpu_tuner.o \
++    src/ged_gpu_ctl.o \
+     src/ged_kpi.o
+diff --git a/drivers/gpu/mediatek/ged/src/ged_gpu_ctl.c b/drivers/gpu/mediatek/ged/src/ged_gpu_ctl.c
+new file mode 100644
+index 000000000..1da9e72bd
+--- /dev/null
++++ b/drivers/gpu/mediatek/ged/src/ged_gpu_ctl.c
+@@ -0,0 +1,631 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * GPU control for the MT6785 GED DVFS.
++ *
++ * Exposes /sys/kernel/gpu with the node names used by most kernel
++ * managers (gpu_model, gpu_busy, gpu_clock, gpu_freq_table,
++ * gpu_min_clock, gpu_max_clock, gpu_governor, gpu_available_governor)
++ * and arbitrates three sources of GPU floor/ceiling requests:
++ *
++ *   - the user (gpu_min_clock / gpu_max_clock),
++ *   - Kprofiles (battery mode caps the GPU, performance mode raises
++ *     the floor),
++ *   - a short boost when the touchscreen is used.
++ *
++ * The result is applied through GED's custom boost (floor) and custom
++ * upbound (ceiling) hooks, which GED already enforces on every DVFS
++ * commit. The thermal limit is applied by GED after these, so it still
++ * wins over everything set here.
++ *
++ * GED levels: index 0 is the highest frequency, table_num - 1 the
++ * lowest. All clocks in this interface are in MHz.
++ */
++
++#define pr_fmt(fmt) "gpu_ctl: " fmt
++
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
++#include <linux/jiffies.h>
++#include <linux/input.h>
++#include <linux/slab.h>
++#include <linux/kprofiles.h>
++
++#include <mt-plat/mtk_gpu_utility.h>
++#include <mtk_gpufreq.h>
++
++#define GPU_CTL_MODEL		"Mali-G76 MC4"
++#define GPU_CTL_GOVERNOR	"ged"
++
++static DEFINE_MUTEX(gpu_ctl_lock);
++static struct kobject *gpu_ctl_kobj;
++
++/* Requests, all in kHz; 0 means "no request". */
++static unsigned int user_min_khz;
++static unsigned int user_max_khz;
++
++/* Kprofiles link */
++static bool kp_link_enabled = true;
++static unsigned int kp_battery_max_khz = 720000;
++static unsigned int kp_perf_min_khz = 520000;
++static int kp_mode_cached;
++
++/* Touch boost */
++static bool touch_boost_enabled = true;
++static unsigned int touch_boost_khz = 570000;
++static unsigned int touch_boost_ms = 150;
++static bool touch_boost_active;
++
++/* Last values pushed to GED, so we only write on change. */
++static int applied_floor = -1;
++static int applied_ceil = -1;
++
++static struct workqueue_struct *gpu_ctl_wq;
++static struct work_struct touch_boost_work;
++static struct delayed_work touch_unboost_work;
++static unsigned long last_touch_jiffies;
++
++static unsigned int gpu_ctl_num_levels(void)
++{
++	return mt_gpufreq_get_dvfs_table_num();
++}
++
++static unsigned int gpu_ctl_lowest_idx(void)
++{
++	unsigned int n = gpu_ctl_num_levels();
++
++	return n ? n - 1 : 0;
++}
++
++/* Lowest OPP that is >= khz (the floor never ends up below the request). */
++static unsigned int gpu_ctl_floor_idx(unsigned int khz)
++{
++	int i;
++
++	for (i = gpu_ctl_lowest_idx(); i > 0; i--)
++		if (mt_gpufreq_get_freq_by_idx(i) >= khz)
++			return i;
++	return 0;
++}
++
++/* Highest OPP that is <= khz (the ceiling never ends up above the request). */
++static unsigned int gpu_ctl_ceil_idx(unsigned int khz)
++{
++	unsigned int i, last = gpu_ctl_lowest_idx();
++
++	for (i = 0; i <= last; i++)
++		if (mt_gpufreq_get_freq_by_idx(i) <= khz)
++			return i;
++	return last;
++}
++
++/*
++ * Recompute the floor and ceiling from all requests and push them to GED.
++ * Must be called with gpu_ctl_lock held, from process context.
++ */
++static void gpu_ctl_apply_locked(void)
++{
++	unsigned int lowest = gpu_ctl_lowest_idx();
++	unsigned int floor = lowest, ceil = 0, idx;
++	int mode = kp_link_enabled ? kp_mode_cached : KP_MODE_DISABLED;
++
++	if (!gpu_ctl_num_levels())
++		return;
++
++	if (user_min_khz) {
++		idx = gpu_ctl_floor_idx(user_min_khz);
++		floor = min(floor, idx);
++	}
++	if (mode == KP_MODE_PERFORMANCE && kp_perf_min_khz) {
++		idx = gpu_ctl_floor_idx(kp_perf_min_khz);
++		floor = min(floor, idx);
++	}
++	if (touch_boost_active && touch_boost_khz) {
++		idx = gpu_ctl_floor_idx(touch_boost_khz);
++		floor = min(floor, idx);
++	}
++
++	if (user_max_khz) {
++		idx = gpu_ctl_ceil_idx(user_max_khz);
++		ceil = max(ceil, idx);
++	}
++	if (mode == KP_MODE_BATTERY && kp_battery_max_khz) {
++		idx = gpu_ctl_ceil_idx(kp_battery_max_khz);
++		ceil = max(ceil, idx);
++	}
++
++	/* The ceiling wins over the floor. */
++	if (floor < ceil)
++		floor = ceil;
++
++	/*
++	 * GED treats a custom boost level of 2 as "no boost" (it maps it to
++	 * the lowest level). Use the next lower OPP instead.
++	 */
++	if (floor == 2 && lowest > 2)
++		floor = 3;
++
++	if ((int)ceil != applied_ceil) {
++		if (mtk_custom_upbound_gpu_freq(ceil))
++			applied_ceil = ceil;
++	}
++	if ((int)floor != applied_floor) {
++		if (mtk_custom_boost_gpu_freq(floor))
++			applied_floor = floor;
++	}
++}
++
++static void gpu_ctl_apply(void)
++{
++	mutex_lock(&gpu_ctl_lock);
++	gpu_ctl_apply_locked();
++	mutex_unlock(&gpu_ctl_lock);
++}
++
++/* ---------------------------------------------------------------- */
++/* Touch boost                                                      */
++/* ---------------------------------------------------------------- */
++
++static void gpu_ctl_touch_boost_fn(struct work_struct *work)
++{
++	mutex_lock(&gpu_ctl_lock);
++	if (touch_boost_enabled && !touch_boost_active) {
++		touch_boost_active = true;
++		gpu_ctl_apply_locked();
++	}
++	mutex_unlock(&gpu_ctl_lock);
++
++	mod_delayed_work(gpu_ctl_wq, &touch_unboost_work,
++			 msecs_to_jiffies(READ_ONCE(touch_boost_ms)));
++}
++
++static void gpu_ctl_touch_unboost_fn(struct work_struct *work)
++{
++	mutex_lock(&gpu_ctl_lock);
++	if (touch_boost_active) {
++		touch_boost_active = false;
++		gpu_ctl_apply_locked();
++	}
++	mutex_unlock(&gpu_ctl_lock);
++}
++
++/* Atomic context: only queue work here. */
++static void gpu_ctl_input_event(struct input_handle *handle,
++				unsigned int type, unsigned int code, int value)
++{
++	unsigned long now = jiffies;
++
++	if (!READ_ONCE(touch_boost_enabled) || !READ_ONCE(touch_boost_khz))
++		return;
++	if (kp_link_enabled && READ_ONCE(kp_mode_cached) == KP_MODE_BATTERY)
++		return;
++
++	/* Rate-limit: a touch generates many events. */
++	if (time_before(now, last_touch_jiffies + msecs_to_jiffies(20)))
++		return;
++	last_touch_jiffies = now;
++
++	queue_work(gpu_ctl_wq, &touch_boost_work);
++}
++
++static int gpu_ctl_input_connect(struct input_handler *handler,
++				 struct input_dev *dev,
++				 const struct input_device_id *id)
++{
++	struct input_handle *handle;
++	int ret;
++
++	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++	if (!handle)
++		return -ENOMEM;
++
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "gpu_ctl";
++
++	ret = input_register_handle(handle);
++	if (ret)
++		goto err_free;
++
++	ret = input_open_device(handle);
++	if (ret)
++		goto err_unregister;
++
++	return 0;
++
++err_unregister:
++	input_unregister_handle(handle);
++err_free:
++	kfree(handle);
++	return ret;
++}
++
++static void gpu_ctl_input_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle);
++}
++
++static const struct input_device_id gpu_ctl_input_ids[] = {
++	/* multi-touch touchscreen */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
++			 INPUT_DEVICE_ID_MATCH_ABSBIT,
++		.evbit = { BIT_MASK(EV_ABS) },
++		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
++			    BIT_MASK(ABS_MT_POSITION_X) |
++			    BIT_MASK(ABS_MT_POSITION_Y) },
++	},
++	{ },
++};
++
++static struct input_handler gpu_ctl_input_handler = {
++	.event		= gpu_ctl_input_event,
++	.connect	= gpu_ctl_input_connect,
++	.disconnect	= gpu_ctl_input_disconnect,
++	.name		= "gpu_ctl",
++	.id_table	= gpu_ctl_input_ids,
++};
++
++/* ---------------------------------------------------------------- */
++/* Kprofiles                                                        */
++/* ---------------------------------------------------------------- */
++
++static int gpu_ctl_kp_notify(struct notifier_block *nb,
++			     unsigned long action, void *data)
++{
++#ifdef CONFIG_KPROFILES
++	if (action != KP_MODE_CHANGE)
++		return NOTIFY_OK;
++
++	WRITE_ONCE(kp_mode_cached, (int)(uintptr_t)data);
++	gpu_ctl_apply();
++#endif
++	return NOTIFY_OK;
++}
++
++static struct notifier_block gpu_ctl_kp_nb = {
++	.notifier_call = gpu_ctl_kp_notify,
++};
++
++/* ---------------------------------------------------------------- */
++/* sysfs                                                            */
++/* ---------------------------------------------------------------- */
++
++static ssize_t gpu_model_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%s\n", GPU_CTL_MODEL);
++}
++
++static ssize_t gpu_busy_show(struct kobject *kobj,
++			     struct kobj_attribute *attr, char *buf)
++{
++	unsigned int load = 0;
++
++	mtk_get_gpu_loading(&load);
++	return scnprintf(buf, PAGE_SIZE, "%u %%\n", load);
++}
++
++static ssize_t gpu_clock_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n",
++			 mt_gpufreq_get_cur_freq() / 1000);
++}
++
++static ssize_t gpu_freq_table_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	unsigned int i, n = gpu_ctl_num_levels(), prev = 0, f;
++	ssize_t len = 0;
++
++	/* Highest first; the GED table repeats some frequencies. */
++	for (i = 0; i < n; i++) {
++		f = mt_gpufreq_get_freq_by_idx(i) / 1000;
++		if (f == prev)
++			continue;
++		prev = f;
++		len += scnprintf(buf + len, PAGE_SIZE - len, "%u ", f);
++	}
++	if (len)
++		buf[len - 1] = '\n';
++	return len;
++}
++
++static ssize_t gpu_min_clock_show(struct kobject *kobj,
++				  struct kobj_attribute *attr, char *buf)
++{
++	unsigned int idx = gpu_ctl_lowest_idx();
++
++	if (applied_floor >= 0)
++		idx = applied_floor;
++	return scnprintf(buf, PAGE_SIZE, "%u\n",
++			 mt_gpufreq_get_freq_by_idx(idx) / 1000);
++}
++
++static ssize_t gpu_min_clock_store(struct kobject *kobj,
++				   struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	unsigned int mhz;
++
++	if (kstrtouint(buf, 0, &mhz) || mhz > 2000)
++		return -EINVAL;
++
++	mutex_lock(&gpu_ctl_lock);
++	/* At or below the lowest OPP means "no floor". */
++	if (mhz * 1000 <= mt_gpufreq_get_freq_by_idx(gpu_ctl_lowest_idx()))
++		user_min_khz = 0;
++	else
++		user_min_khz = mhz * 1000;
++	gpu_ctl_apply_locked();
++	mutex_unlock(&gpu_ctl_lock);
++	return count;
++}
++
++static ssize_t gpu_max_clock_show(struct kobject *kobj,
++				  struct kobj_attribute *attr, char *buf)
++{
++	unsigned int idx = 0;
++
++	if (applied_ceil >= 0)
++		idx = applied_ceil;
++	return scnprintf(buf, PAGE_SIZE, "%u\n",
++			 mt_gpufreq_get_freq_by_idx(idx) / 1000);
++}
++
++static ssize_t gpu_max_clock_store(struct kobject *kobj,
++				   struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	unsigned int mhz;
++
++	if (kstrtouint(buf, 0, &mhz) || mhz > 2000)
++		return -EINVAL;
++
++	mutex_lock(&gpu_ctl_lock);
++	/* 0 or at/above the highest OPP means "no ceiling". */
++	if (!mhz || mhz * 1000 >= mt_gpufreq_get_freq_by_idx(0))
++		user_max_khz = 0;
++	else
++		user_max_khz = mhz * 1000;
++	gpu_ctl_apply_locked();
++	mutex_unlock(&gpu_ctl_lock);
++	return count;
++}
++
++static ssize_t gpu_governor_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%s\n", GPU_CTL_GOVERNOR);
++}
++
++static ssize_t gpu_governor_store(struct kobject *kobj,
++				  struct kobj_attribute *attr,
++				  const char *buf, size_t count)
++{
++	/* Only one governor; accept it so managers don't report errors. */
++	if (!sysfs_streq(buf, GPU_CTL_GOVERNOR))
++		return -EINVAL;
++	return count;
++}
++
++static ssize_t gpu_available_governor_show(struct kobject *kobj,
++					   struct kobj_attribute *attr,
++					   char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%s\n", GPU_CTL_GOVERNOR);
++}
++
++/* Boolean tunables */
++#define GPU_CTL_BOOL(_name, _var)					\
++static ssize_t _name##_show(struct kobject *kobj,			\
++			    struct kobj_attribute *attr, char *buf)	\
++{									\
++	return scnprintf(buf, PAGE_SIZE, "%d\n", _var);			\
++}									\
++static ssize_t _name##_store(struct kobject *kobj,			\
++			     struct kobj_attribute *attr,		\
++			     const char *buf, size_t count)		\
++{									\
++	bool val;							\
++									\
++	if (kstrtobool(buf, &val))					\
++		return -EINVAL;						\
++	mutex_lock(&gpu_ctl_lock);					\
++	_var = val;							\
++	if (!touch_boost_enabled)					\
++		touch_boost_active = false;				\
++	gpu_ctl_apply_locked();						\
++	mutex_unlock(&gpu_ctl_lock);					\
++	return count;							\
++}
++
++GPU_CTL_BOOL(touch_boost, touch_boost_enabled)
++GPU_CTL_BOOL(kprofiles_link, kp_link_enabled)
++
++/* Clock tunables in MHz (0 disables) */
++#define GPU_CTL_MHZ(_name, _var)					\
++static ssize_t _name##_show(struct kobject *kobj,			\
++			    struct kobj_attribute *attr, char *buf)	\
++{									\
++	return scnprintf(buf, PAGE_SIZE, "%u\n", _var / 1000);		\
++}									\
++static ssize_t _name##_store(struct kobject *kobj,			\
++			     struct kobj_attribute *attr,		\
++			     const char *buf, size_t count)		\
++{									\
++	unsigned int mhz;						\
++									\
++	if (kstrtouint(buf, 0, &mhz) || mhz > 2000)			\
++		return -EINVAL;						\
++	mutex_lock(&gpu_ctl_lock);					\
++	_var = mhz * 1000;						\
++	gpu_ctl_apply_locked();						\
++	mutex_unlock(&gpu_ctl_lock);					\
++	return count;							\
++}
++
++GPU_CTL_MHZ(touch_boost_freq, touch_boost_khz)
++GPU_CTL_MHZ(kprofiles_battery_max, kp_battery_max_khz)
++GPU_CTL_MHZ(kprofiles_performance_min, kp_perf_min_khz)
++
++static ssize_t touch_boost_ms_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", touch_boost_ms);
++}
++
++static ssize_t touch_boost_ms_store(struct kobject *kobj,
++				    struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	unsigned int ms;
++
++	if (kstrtouint(buf, 0, &ms) || ms < 20 || ms > 2000)
++		return -EINVAL;
++	WRITE_ONCE(touch_boost_ms, ms);
++	return count;
++}
++
++static ssize_t status_show(struct kobject *kobj,
++			   struct kobj_attribute *attr, char *buf)
++{
++	static const char * const kp_names[] = {
++		"disabled", "battery", "balanced", "performance"
++	};
++	int mode = READ_ONCE(kp_mode_cached);
++	unsigned int load = 0;
++
++	mtk_get_gpu_loading(&load);
++	return scnprintf(buf, PAGE_SIZE,
++		"clock: %u MHz, load: %u%%\n"
++		"floor: %u MHz (idx %d), ceiling: %u MHz (idx %d)\n"
++		"user: min %u max %u MHz\n"
++		"kprofiles: %s%s\n"
++		"touch boost: %s, %u MHz for %u ms%s\n",
++		mt_gpufreq_get_cur_freq() / 1000, load,
++		applied_floor >= 0 ?
++			mt_gpufreq_get_freq_by_idx(applied_floor) / 1000 : 0,
++		applied_floor,
++		applied_ceil >= 0 ?
++			mt_gpufreq_get_freq_by_idx(applied_ceil) / 1000 : 0,
++		applied_ceil,
++		user_min_khz / 1000, user_max_khz / 1000,
++		(mode >= 0 && mode <= 3) ? kp_names[mode] : "?",
++		kp_link_enabled ? "" : " (not linked)",
++		touch_boost_enabled ? "on" : "off",
++		touch_boost_khz / 1000, touch_boost_ms,
++		touch_boost_active ? " (active)" : "");
++}
++
++#define GPU_RO(_name) \
++	static struct kobj_attribute _name##_attr = __ATTR_RO(_name)
++#define GPU_RW(_name) \
++	static struct kobj_attribute _name##_attr = \
++		__ATTR(_name, 0644, _name##_show, _name##_store)
++
++GPU_RO(gpu_model);
++GPU_RO(gpu_busy);
++GPU_RO(gpu_clock);
++GPU_RO(gpu_freq_table);
++GPU_RW(gpu_min_clock);
++GPU_RW(gpu_max_clock);
++GPU_RW(gpu_governor);
++GPU_RO(gpu_available_governor);
++GPU_RW(touch_boost);
++GPU_RW(touch_boost_freq);
++GPU_RW(touch_boost_ms);
++GPU_RW(kprofiles_link);
++GPU_RW(kprofiles_battery_max);
++GPU_RW(kprofiles_performance_min);
++GPU_RO(status);
++
++static struct attribute *gpu_ctl_attrs[] = {
++	&gpu_model_attr.attr,
++	&gpu_busy_attr.attr,
++	&gpu_clock_attr.attr,
++	&gpu_freq_table_attr.attr,
++	&gpu_min_clock_attr.attr,
++	&gpu_max_clock_attr.attr,
++	&gpu_governor_attr.attr,
++	&gpu_available_governor_attr.attr,
++	&touch_boost_attr.attr,
++	&touch_boost_freq_attr.attr,
++	&touch_boost_ms_attr.attr,
++	&kprofiles_link_attr.attr,
++	&kprofiles_battery_max_attr.attr,
++	&kprofiles_performance_min_attr.attr,
++	&status_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group gpu_ctl_group = {
++	.attrs = gpu_ctl_attrs,
++};
++
++/* Called from the GED probe, after ged_dvfs_system_init(). */
++int ged_gpu_ctl_init(void)
++{
++	int ret;
++
++	gpu_ctl_wq = alloc_workqueue("gpu_ctl", WQ_HIGHPRI | WQ_UNBOUND, 0);
++	if (!gpu_ctl_wq)
++		return -ENOMEM;
++
++	INIT_WORK(&touch_boost_work, gpu_ctl_touch_boost_fn);
++	INIT_DELAYED_WORK(&touch_unboost_work, gpu_ctl_touch_unboost_fn);
++
++	gpu_ctl_kobj = kobject_create_and_add("gpu", kernel_kobj);
++	if (!gpu_ctl_kobj) {
++		ret = -ENOMEM;
++		goto err_wq;
++	}
++
++	ret = sysfs_create_group(gpu_ctl_kobj, &gpu_ctl_group);
++	if (ret)
++		goto err_kobj;
++
++	kp_mode_cached = kp_active_mode();
++	kp_notifier_register_client(&gpu_ctl_kp_nb);
++
++	ret = input_register_handler(&gpu_ctl_input_handler);
++	if (ret)
++		pr_err("touch boost unavailable (%d)\n", ret);
++
++	/* Apply the Kprofiles mode active at boot, if any. */
++	gpu_ctl_apply();
++
++	pr_info("ready, %u levels, %u-%u MHz\n", gpu_ctl_num_levels(),
++		mt_gpufreq_get_freq_by_idx(gpu_ctl_lowest_idx()) / 1000,
++		mt_gpufreq_get_freq_by_idx(0) / 1000);
++	return 0;
++
++err_kobj:
++	kobject_put(gpu_ctl_kobj);
++	gpu_ctl_kobj = NULL;
++err_wq:
++	destroy_workqueue(gpu_ctl_wq);
++	gpu_ctl_wq = NULL;
++	return ret;
++}
++
++void ged_gpu_ctl_exit(void)
++{
++	if (!gpu_ctl_wq)
++		return;
++
++	input_unregister_handler(&gpu_ctl_input_handler);
++	kp_notifier_unregister_client(&gpu_ctl_kp_nb);
++	cancel_work_sync(&touch_boost_work);
++	cancel_delayed_work_sync(&touch_unboost_work);
++	sysfs_remove_group(gpu_ctl_kobj, &gpu_ctl_group);
++	kobject_put(gpu_ctl_kobj);
++	destroy_workqueue(gpu_ctl_wq);
++	gpu_ctl_wq = NULL;
++}
+diff --git a/drivers/gpu/mediatek/ged/src/ged_main.c b/drivers/gpu/mediatek/ged/src/ged_main.c
+index bb3ef1c8f..73cd5db9b 100644
+--- a/drivers/gpu/mediatek/ged/src/ged_main.c
++++ b/drivers/gpu/mediatek/ged/src/ged_main.c
+@@ -64,6 +64,8 @@ static long ged_ioctl_compat(struct file *pFile,
+ #endif
+ static int ged_pdrv_probe(struct platform_device *pdev);
+ static void ged_exit(void);
++int ged_gpu_ctl_init(void);
++void ged_gpu_ctl_exit(void);
+ static int ged_init(void);
+ 
+ /**
+@@ -475,6 +477,10 @@ static int ged_pdrv_probe(struct platform_device *pdev)
+ 		goto ERROR;
+ 	}
+ 
++	/* Optional: /sys/kernel/gpu, Kprofiles link and touch boost. */
++	if (ged_gpu_ctl_init())
++		GED_LOGE("Failed to init GPU control!\n");
++
+ #ifndef GED_BUFFER_LOG_DISABLE
+ 	ghLogBuf_GPU = ged_log_buf_alloc(512, 128 * 512,
+ 		GED_LOG_BUF_TYPE_RINGBUFFER, "GPU_FENCE", NULL);
+@@ -572,6 +578,7 @@ static void ged_exit(void)
+ 
+ 	ged_gpu_tuner_exit();
+ 
++	ged_gpu_ctl_exit();
+ 	ged_kpi_system_exit();
+ 
+ 	ged_ge_exit();
+-- 
+2.43.0
+

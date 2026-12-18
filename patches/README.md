@@ -48,6 +48,7 @@ compila `Image.gz-dtb` + módulos.
 | **0034** ⚠️ | Overclock: el compositor de MediaTek construye su modo de pantalla con `DISP_IOCTL_GET_SUPPORTED_FPS` (y cae a 60 Hz si falla, como pasaba siempre sin ARR). Con el overclock activo ahora devuelve el refresco real |
 | **0035** ⚠️ | Overclock: rellena también `vsyncFPS` en `MTKFB_GET_DISPLAY_IF_INFORMATION` (stock lo deja a 0, que el compositor toma como 60 Hz) |
 | **0036** ⚠️ | Overclock: **la clave**. El compositor de MediaTek solo lee sus modos de pantalla (`GET_MULTI_CONFIGS`) si el kernel anuncia `DISP_FEATURE_DYNFPS`; si no, usa 60 Hz. Con el overclock activo se anuncia y se responde con un único modo al refresco real |
+| **0037** | GPU: interfaz estándar `/sys/kernel/gpu` (modelo, carga, reloj, tabla, mín/máx en MHz), enlace con Kprofiles (batería limita la GPU, rendimiento sube el mínimo) y boost al tocar la pantalla |
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
@@ -290,6 +291,51 @@ frecuencia cuando no hace falta, así que el nivel 2 no fuerza 900 MHz
 constantes. El boost por interacción (tocar la pantalla, abrir apps) ya
 lo gestiona la PowerHAL de Android vía `perfmgr`/`fpsgo` y el boost de
 GPU del GED; subir aquí el techo es lo que les deja llegar más alto.
+
+### `/sys/kernel/gpu` (parche 0037)
+
+Interfaz con los nombres que usan los kernel managers (Franco Kernel
+Manager, SmartPack, etc.). Todos los relojes en MHz:
+
+```
+cat /sys/kernel/gpu/gpu_model        # Mali-G76 MC4
+cat /sys/kernel/gpu/gpu_busy         # carga actual (%)
+cat /sys/kernel/gpu/gpu_clock        # frecuencia actual
+cat /sys/kernel/gpu/gpu_freq_table   # frecuencias disponibles
+echo 600 > /sys/kernel/gpu/gpu_min_clock   # mínimo (0 = sin mínimo)
+echo 700 > /sys/kernel/gpu/gpu_max_clock   # máximo (0 = sin tope)
+cat /sys/kernel/gpu/status           # resumen de todo
+```
+
+El valor se ajusta a la frecuencia real más cercana (el mínimo hacia
+arriba, el máximo hacia abajo). El gobernador sigue siendo el GED: el
+mínimo y el máximo solo acotan sus decisiones, y el límite térmico del
+GED manda sobre todo esto.
+
+**Kprofiles** (`kprofiles_link`, activado por defecto):
+
+| Modo Kprofiles | GPU |
+|---|---|
+| batería | tope en `kprofiles_battery_max` (720 MHz) y sin boost al tocar |
+| equilibrado / desactivado | stock |
+| rendimiento | mínimo en `kprofiles_performance_min` (520 MHz) |
+
+**Boost al tocar** (`touch_boost`, activado por defecto): al tocar la
+pantalla el mínimo sube a `touch_boost_freq` (570 MHz) durante
+`touch_boost_ms` (150 ms, se renueva mientras sigas tocando). Ayuda en
+los primeros frames de un scroll, cuando el GED aún no ha subido.
+
+```
+echo 0   > /sys/kernel/gpu/touch_boost          # desactivar
+echo 650 > /sys/kernel/gpu/touch_boost_freq     # MHz
+echo 300 > /sys/kernel/gpu/touch_boost_ms       # 20-2000 ms
+echo 0   > /sys/kernel/gpu/kprofiles_link       # ignorar Kprofiles
+```
+
+Se combinan así: gana el mínimo más alto y el máximo más bajo, y si
+chocan gana el máximo. Ojo: la PowerHAL también puede escribir en
+`/sys/kernel/ged/hal/custom_boost_gpu_freq`; el último en escribir manda
+hasta el siguiente cambio aquí.
 
 ## Reparación de IMEI (pox-imei-fixer y mtk_imei)
 
