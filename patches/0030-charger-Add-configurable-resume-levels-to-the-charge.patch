@@ -1,0 +1,172 @@
+From 76f6d2888eba38ed8f1b04a092b12945c5440e3a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 03:15:54 +0000
+Subject: [PATCH 30/31] charger: Add configurable resume levels to the charge
+ control
+
+/sys/kernel/battery_protection/charge_resume sets the SoC at which
+charging restarts after charge_limit was reached, and temp_resume the
+temperature at which the thermal guard lets it restart. 0 keeps the
+previous fixed hysteresis (limit - 5 %, temp_limit - 2 C). The status
+string now shows the resume point.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../supply/mediatek/charger/mtk_charger.c     | 89 +++++++++++++++++--
+ 1 file changed, 83 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/power/supply/mediatek/charger/mtk_charger.c b/drivers/power/supply/mediatek/charger/mtk_charger.c
+index 010086882..00a8d351e 100644
+--- a/drivers/power/supply/mediatek/charger/mtk_charger.c
++++ b/drivers/power/supply/mediatek/charger/mtk_charger.c
+@@ -1821,6 +1821,14 @@ static int chg_ctl_bypass;		/* 1: hold charging, run from VBUS */
+ static int chg_ctl_limit = 100;		/* stop charging at this UI SoC */
+ static int chg_ctl_thermal_guard;	/* extra battery temp cut-off */
+ static int chg_ctl_temp_limit = 45;	/* degC, 30..55 */
++/*
++ * Smart charging: once charging stopped at chg_ctl_limit (or on the
++ * thermal guard), only resume when the SoC drops to chg_ctl_resume (or the
++ * temperature to chg_ctl_temp_resume). 0 keeps the default hysteresis of
++ * 5 % below the limit and 2 degC below temp_limit.
++ */
++static int chg_ctl_resume;		/* UI SoC, 0 = limit - 5 */
++static int chg_ctl_temp_resume;		/* degC, 0 = temp_limit - 2 */
+ static int chg_ctl_watt = CHG_CTL_WATT_MAX;
+ static int chg_ctl_reason = CHG_CTL_NONE;
+ 
+@@ -1830,6 +1838,24 @@ int mtk_chg_ctl_watt_get(void)
+ }
+ EXPORT_SYMBOL(mtk_chg_ctl_watt_get);
+ 
++static int chg_ctl_resume_level(void)
++{
++	int resume = READ_ONCE(chg_ctl_resume);
++
++	if (resume <= 0 || resume >= chg_ctl_limit)
++		resume = chg_ctl_limit - 5;
++	return resume;
++}
++
++static int chg_ctl_temp_resume_level(void)
++{
++	int resume = READ_ONCE(chg_ctl_temp_resume);
++
++	if (resume <= 0 || resume >= chg_ctl_temp_limit)
++		resume = chg_ctl_temp_limit - 2;
++	return resume;
++}
++
+ /* Returns false if charging must be held off right now. */
+ static bool chg_ctl_allow_charging(int temperature)
+ {
+@@ -1874,7 +1900,7 @@ static bool chg_ctl_allow_charging(int temperature)
+ 	if (chg_ctl_limit < 100) {
+ 		if (uisoc >= chg_ctl_limit ||
+ 		    (chg_ctl_reason == CHG_CTL_LIMIT &&
+-		     uisoc > chg_ctl_limit - 5)) {
++		     uisoc > chg_ctl_resume_level())) {
+ 			chg_ctl_reason = CHG_CTL_LIMIT;
+ 			return false;
+ 		}
+@@ -1883,7 +1909,7 @@ static bool chg_ctl_allow_charging(int temperature)
+ 	if (chg_ctl_thermal_guard) {
+ 		if (temperature >= chg_ctl_temp_limit ||
+ 		    (chg_ctl_reason == CHG_CTL_THERMAL &&
+-		     temperature > chg_ctl_temp_limit - 2)) {
++		     temperature > chg_ctl_temp_resume_level())) {
+ 			chg_ctl_reason = CHG_CTL_THERMAL;
+ 			return false;
+ 		}
+@@ -3547,11 +3573,14 @@ int mtk_chg_ctl_status_get(char *buf, size_t size)
+ 	case CHG_CTL_BYPASS:
+ 		return scnprintf(buf, size, "BYPASS_MODE\n");
+ 	case CHG_CTL_LIMIT:
+-		return scnprintf(buf, size, "CHARGE_LIMIT_REACHED (%d%%)\n",
+-				 chg_ctl_limit);
++		return scnprintf(buf, size,
++				 "CHARGE_LIMIT_REACHED (%d%%, resume at %d%%)\n",
++				 chg_ctl_limit, chg_ctl_resume_level());
+ 	case CHG_CTL_THERMAL:
+-		return scnprintf(buf, size, "THERMAL_GUARD_ACTIVE (%dC)\n",
+-				 chg_ctl_temp_limit);
++		return scnprintf(buf, size,
++				 "THERMAL_GUARD_ACTIVE (%dC, resume at %dC)\n",
++				 chg_ctl_temp_limit,
++				 chg_ctl_temp_resume_level());
+ 	case CHG_CTL_OVP:
+ 		return scnprintf(buf, size, "OVER_VOLTAGE_GUARD\n");
+ 	default:
+@@ -3598,6 +3627,50 @@ static ssize_t charge_limit_store(struct kobject *kobj,
+ 	return count;
+ }
+ 
++/*
++ * charge_resume: SoC at which charging restarts after charge_limit was
++ * reached. 0 = default (limit - 5). Values outside 20..limit-1 fall back
++ * to the default when used (charging is always allowed below 20 %).
++ */
++static ssize_t charge_resume_show(struct kobject *kobj,
++				  struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", chg_ctl_resume);
++}
++
++static ssize_t charge_resume_store(struct kobject *kobj,
++				   struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 10, &val) || (val != 0 && (val < 20 || val > 99)))
++		return -EINVAL;
++	WRITE_ONCE(chg_ctl_resume, val);
++	chg_ctl_kick();
++	return count;
++}
++
++/* temp_resume: degC at which the thermal guard lets charging restart */
++static ssize_t temp_resume_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", chg_ctl_temp_resume);
++}
++
++static ssize_t temp_resume_store(struct kobject *kobj,
++				 struct kobj_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 10, &val) || (val != 0 && (val < 25 || val > 54)))
++		return -EINVAL;
++	WRITE_ONCE(chg_ctl_temp_resume, val);
++	chg_ctl_kick();
++	return count;
++}
++
+ static ssize_t thermal_guard_show(struct kobject *kobj,
+ 				  struct kobj_attribute *attr, char *buf)
+ {
+@@ -3675,6 +3748,8 @@ static ssize_t battery_temp_show(struct kobject *kobj,
+ 
+ static struct kobj_attribute chg_ctl_bypass_attr = __ATTR_RW(bypass_mode);
+ static struct kobj_attribute chg_ctl_limit_attr = __ATTR_RW(charge_limit);
++static struct kobj_attribute chg_ctl_resume_attr = __ATTR_RW(charge_resume);
++static struct kobj_attribute chg_ctl_tresume_attr = __ATTR_RW(temp_resume);
+ static struct kobj_attribute chg_ctl_tguard_attr = __ATTR_RW(thermal_guard);
+ static struct kobj_attribute chg_ctl_tlimit_attr = __ATTR_RW(temp_limit);
+ static struct kobj_attribute chg_ctl_watt_attr = __ATTR_RW(charge_watt);
+@@ -3685,7 +3760,9 @@ static struct kobj_attribute chg_ctl_temp_attr = __ATTR_RO(battery_temp);
+ static struct attribute *chg_ctl_attrs[] = {
+ 	&chg_ctl_bypass_attr.attr,
+ 	&chg_ctl_limit_attr.attr,
++	&chg_ctl_resume_attr.attr,
+ 	&chg_ctl_tguard_attr.attr,
++	&chg_ctl_tresume_attr.attr,
+ 	&chg_ctl_tlimit_attr.attr,
+ 	&chg_ctl_watt_attr.attr,
+ 	&chg_ctl_status_attr.attr,
+-- 
+2.43.0
+

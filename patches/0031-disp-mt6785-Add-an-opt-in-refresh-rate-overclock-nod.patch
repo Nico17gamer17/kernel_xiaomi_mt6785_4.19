@@ -1,0 +1,150 @@
+From fdf7d2fe73c5210e6dadea18569756c009b8d98c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 03:15:55 +0000
+Subject: [PATCH 31/31] disp: mt6785: Add an opt-in refresh rate overclock node
+ [EXPERIMENTAL]
+
+/sys/kernel/display_oc/refresh_rate (60-70 Hz) scales the panel's stock
+DSI PLL clock and applies it through the driver's existing live MIPI
+clock change path. It is never persistent: every boot starts at the
+stock 60 Hz. pll_clock shows the clock in use.
+
+Also release the primary path lock in primary_display_mipi_clk_change()
+when it bails out in command mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../video/mt6785/videox/primary_display.c     | 102 ++++++++++++++++++
+ 1 file changed, 102 insertions(+)
+
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+index c9ba77bc9..272b80dcd 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
++++ b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+@@ -19,6 +19,8 @@
+ #include <linux/slab.h>
+ #include <linux/device.h>
+ #include <linux/pm_wakeup.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
+ #include <asm/cacheflush.h>
+ #if defined(CONFIG_MTK_ION)
+ #include "mtk_ion.h"
+@@ -8990,6 +8992,7 @@ int primary_display_mipi_clk_change(unsigned int clk_value)
+ 
+ 	if (!primary_display_is_video_mode()) {
+ 		DISPCHECK("clk change CMD Mode return\n");
++		_primary_path_unlock(__func__);
+ 		return 0;
+ 	}
+ 
+@@ -9026,6 +9029,105 @@ int primary_display_mipi_clk_change(unsigned int clk_value)
+ 	return 0;
+ }
+ 
++/*
++ * Display refresh overclock: /sys/kernel/display_oc/refresh_rate
++ *
++ * The video-mode panel timing is fixed in pixels, so the refresh rate
++ * scales with the DSI PLL clock. Writing a rate between 60 and 70 Hz
++ * scales the panel's stock PLL_CLOCK accordingly and applies it through
++ * primary_display_mipi_clk_change() (the same live clock-change path the
++ * driver already has). Never persistent: every boot starts at the stock
++ * clock, so a panel that does not like it is fixed by writing 60 or by
++ * rebooting. If the screen is off, the new clock is used on the next
++ * resume. Android keeps reporting 60 Hz.
++ */
++#define DISP_OC_MIN_FPS	60
++#define DISP_OC_MAX_FPS	70
++
++static DEFINE_MUTEX(disp_oc_lock);
++static unsigned int disp_oc_stock_pll;
++static unsigned int disp_oc_fps = DISP_OC_MIN_FPS;
++
++static ssize_t refresh_rate_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", disp_oc_fps);
++}
++
++static ssize_t refresh_rate_store(struct kobject *kobj,
++				  struct kobj_attribute *attr,
++				  const char *buf, size_t count)
++{
++	unsigned int fps, clk;
++
++	if (kstrtouint(buf, 10, &fps) ||
++	    fps < DISP_OC_MIN_FPS || fps > DISP_OC_MAX_FPS)
++		return -EINVAL;
++
++	if (!pgc || !pgc->plcm || !pgc->plcm->params)
++		return -ENODEV;
++
++	mutex_lock(&disp_oc_lock);
++	if (!disp_oc_stock_pll)
++		disp_oc_stock_pll = pgc->plcm->params->dsi.PLL_CLOCK;
++	if (!disp_oc_stock_pll) {
++		mutex_unlock(&disp_oc_lock);
++		return -ENODEV;
++	}
++
++	clk = DIV_ROUND_CLOSEST(disp_oc_stock_pll * fps, DISP_OC_MIN_FPS);
++
++	/* Live change; skipped by the driver while the screen is off */
++	primary_display_mipi_clk_change(clk);
++	/* Either way, the resume path programs the clock from the params */
++	_primary_path_lock(__func__);
++	pgc->plcm->params->dsi.PLL_CLOCK = clk;
++	_primary_path_unlock(__func__);
++	disp_oc_fps = fps;
++	mutex_unlock(&disp_oc_lock);
++
++	DISPCHECK("display_oc: %u Hz, PLL_CLOCK %u (stock %u)\n",
++		  fps, clk, disp_oc_stock_pll);
++	return count;
++}
++
++static ssize_t pll_clock_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	if (!pgc || !pgc->plcm || !pgc->plcm->params)
++		return -ENODEV;
++	return scnprintf(buf, PAGE_SIZE, "%u\n",
++			 pgc->plcm->params->dsi.PLL_CLOCK);
++}
++
++static struct kobj_attribute disp_oc_rate_attr = __ATTR_RW(refresh_rate);
++static struct kobj_attribute disp_oc_pll_attr = __ATTR_RO(pll_clock);
++
++static struct attribute *disp_oc_attrs[] = {
++	&disp_oc_rate_attr.attr,
++	&disp_oc_pll_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group disp_oc_group = {
++	.attrs = disp_oc_attrs,
++};
++
++static int __init disp_oc_init(void)
++{
++	struct kobject *kobj;
++
++	kobj = kobject_create_and_add("display_oc", kernel_kobj);
++	if (!kobj)
++		return -ENOMEM;
++	if (sysfs_create_group(kobj, &disp_oc_group)) {
++		kobject_put(kobj);
++		return -ENOMEM;
++	}
++	return 0;
++}
++late_initcall(disp_oc_init);
++
+ /********************** Legacy DISP API ****************************/
+ UINT32 DISP_GetScreenWidth(void)
+ {
+-- 
+2.43.0
+

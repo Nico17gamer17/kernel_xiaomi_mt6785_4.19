@@ -41,6 +41,8 @@ compila `Image.gz-dtb` + módulos.
 | **0027** | **Audio (MT6359)**: `headphone_gain` (+0-8 dB en auriculares) y `mic_gain` (+0-4 pasos de 6 dB en el micro) pasan a ser reales. Arregla además un off-by-one en el índice de ganancia del micro |
 | **0028** | **schedutil afinable**: nuevos tunables `freq_margin`, `hispeed_load`/`hispeed_freq` e `iowait_boost_enable`. Por defecto se comporta igual que stock |
 | **0029** | **Red + governor**: `fq_codel` como qdisc por defecto, CAKE y PIE disponibles, 8 algoritmos TCP más (bbr sigue por defecto) y el governor `conservative` |
+| **0030** | **Carga inteligente**: `charge_resume` y `temp_resume` eligen en qué % / a qué temperatura vuelve a cargar tras parar por límite o por calor |
+| **0031** ⚠️ | **Overclock de pantalla** opcional (60-70 Hz) en `/sys/kernel/display_oc/refresh_rate`. Nunca se guarda: cada arranque empieza en 60 Hz |
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
@@ -199,6 +201,48 @@ powersave, userspace y performance).
   cat /proc/sys/net/ipv4/tcp_available_congestion_control
   echo westwood > /proc/sys/net/ipv4/tcp_congestion_control
   ```
+
+## Carga inteligente (parche 0030)
+
+Todo en `/sys/kernel/battery_protection/`:
+
+```
+echo 80 > charge_limit     # deja de cargar al 80 % (50-99; 0/100 = sin límite)
+echo 75 > charge_resume    # vuelve a cargar al bajar al 75 % (20-99; 0 = límite-5)
+echo 1  > thermal_guard    # para de cargar si la batería se calienta
+echo 42 > temp_limit       # ... a partir de 42 °C (30-55)
+echo 38 > temp_resume      # ... y sigue al bajar a 38 °C (25-54; 0 = límite-2)
+cat status                 # p.ej. CHARGE_LIMIT_REACHED (80%, resume at 75%)
+```
+
+Un `charge_resume` mayor o igual que el límite se ignora (usa límite-5).
+Por debajo del 20 % siempre carga. Con `charge_resume` muy por debajo del
+límite el móvil se queda más tiempo enchufado sin cargar; es normal.
+Los valores no se guardan al reiniciar: ponlos en un script de arranque
+(p.ej. `service.sh` de un módulo de KernelSU).
+
+## Overclock de pantalla (parche 0031) ⚠️
+
+```
+echo 66 > /sys/kernel/display_oc/refresh_rate   # 60-70 Hz
+cat /sys/kernel/display_oc/pll_clock            # reloj DSI en uso (stock 553)
+echo 60 > /sys/kernel/display_oc/refresh_rate   # volver a stock
+```
+
+Sube el reloj DSI del panel en proporción (66 Hz → 608, 70 Hz → 645) usando
+el mismo cambio de reloj en caliente que ya trae el driver. Se puede
+comprobar con una app de test de refresco (p.ej. testufo.com).
+
+- **No es persistente**: cada arranque empieza en 60 Hz. Si la pantalla
+  parpadea, se ve con rayas o se queda en negro, escribe `60` (por adb) o
+  reinicia. Para dejarlo fijo, ponlo en el `service.sh` de un módulo solo
+  cuando hayas probado que tu panel lo aguanta.
+- Depende del panel (Tianma/CSOT NT36672A o EBBG FT8719): cada unidad
+  aguanta un máximo distinto. Sube de 1 en 1 o de 2 en 2.
+- Android sigue informando 60 Hz: la interfaz y el scroll van con el
+  refresco real, pero juegos con tope de 60 fps seguirán a 60.
+- Un reloj MIPI más alto puede causar algo de interferencia con la señal
+  móvil en algunas bandas, y gasta un poco más de batería.
 
 ## SUSFS: no incluido (por ahora)
 
