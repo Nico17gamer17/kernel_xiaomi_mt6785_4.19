@@ -1,0 +1,6 @@
+id=begonia_tweaks
+name=Begonia Tweaks
+version=1
+versionCode=1
+author=begonia-kernel
+description=Aplica al arrancar los ajustes de /data/adb/begonia_tweaks.conf (carga, CPU, GPU, color, audio)

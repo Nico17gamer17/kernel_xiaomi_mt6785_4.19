@@ -52,6 +52,7 @@ compila `Image.gz-dtb` + módulos.
 | **0038** | Batería: tope de CPU en modo batería de Kprofiles (`/sys/kernel/cpu_saver`); con la pantalla apagada se activa solo |
 | **0039** | Batería: monitor de consumo `/sys/kernel/battery_monitor` (gasto con pantalla encendida/apagada, %/h, deep sleep) |
 | **0040** | Carga: perfiles `charge_profile` (salud / normal / rápida) en `/sys/kernel/battery_protection` |
+| **0041** | Pantalla: color tipo KCAL `/sys/kernel/display_color` (rojo/verde/azul, saturación, tono) sobre el corrector de color del hardware, compatible con la luz nocturna |
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
@@ -249,6 +250,42 @@ En el cargador de pared, `rapida` carga igual de rápido que `normal`: el
 máximo de este móvil ya son 18 W. Solo cambia en un puerto USB de PC
 (900 mA en vez de 500 mA), y además añade una guardia térmica. Si después
 cambias un valor a mano, se lee `[custom]`.
+
+## Color de pantalla (parche 0041)
+
+```
+cd /sys/kernel/display_color
+echo 240 > blue          # rojo/verde/azul: 0-256 (256 = normal)
+echo 120 > saturation    # 0-200 % (100 = normal, 0 = blanco y negro)
+echo 0   > hue           # tono: -180..180 grados (0 = normal)
+cat status               # valores y matriz resultante
+```
+
+Usa el corrector de color del hardware (CCORR) de MediaTek, en la etapa
+de matriz RGB que el driver ya tenía y que nadie usaba. Android sigue
+aplicando encima su propia matriz (luz nocturna, modos de color), así que
+las dos cosas funcionan a la vez. Se mantiene al apagar y encender la
+pantalla, pero no al reiniciar (usa el módulo Begonia Tweaks). No hay
+contraste: el CCORR solo multiplica y no puede sumar un desplazamiento.
+Si al cambiar valores no ves nada, la ROM tiene el CCORR en bypass;
+avisa con `cat status`.
+
+## Módulo Begonia Tweaks (guardar ajustes)
+
+Ninguno de estos nodos recuerda su valor al reiniciar. El módulo de
+KernelSU `begonia_tweaks` aplica al arrancar lo que pongas en
+`/data/adb/begonia_tweaks.conf`, que se crea al instalarlo con todo vacío,
+es decir, sin tocar nada. Rellena solo lo que quieras, por ejemplo:
+
+```
+charge_profile=salud
+cpu_saver_big_max=1300
+color_saturation=115
+```
+
+Para aplicarlo sin reiniciar: `su -c sh /data/adb/modules/begonia_tweaks/apply.sh`.
+El resultado se guarda en `/data/adb/begonia_tweaks.log` (OK, FAIL si el
+valor está fuera de rango, SKIP si el kernel no tiene ese nodo).
 
 ## Ahorro de batería
 

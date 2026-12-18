@@ -1,0 +1,6 @@
+id=display_oc
+name=Display OC begonia
+version=4
+versionCode=4
+author=begonia-kernel
+description=Aplica al arrancar el refresco guardado en /data/adb/display_oc.conf (kernel con parche 0031)

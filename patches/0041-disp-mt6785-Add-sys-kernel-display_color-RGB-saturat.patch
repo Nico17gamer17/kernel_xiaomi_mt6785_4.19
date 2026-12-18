@@ -1,0 +1,276 @@
+From 627274c2cb23be892a898238085e4aac1d134ac3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 19:37:15 +0000
+Subject: [PATCH] disp: mt6785: Add /sys/kernel/display_color (RGB, saturation,
+ hue)
+
+KCAL-like color control on the CCORR engine. The user matrix goes into
+the CCORR's otherwise unused RGB matrix stage, which the driver already
+multiplies after Android's color transform (night light, color modes)
+and the PQ coefficients, and re-applies on every power on.
+
+Nodes: red/green/blue (0-256), saturation (0-200 %), hue (-180..180)
+and status. Updates are written through a primary display cmdq handle
+under the path lock, like the PQ ioctls; with the display off the
+matrix is only stored. Contrast needs an offset the CCORR does not
+have, so it is not offered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../mediatek/video/common/corr10/ddp_gamma.c  |  26 +++
+ .../misc/mediatek/video/include/ddp_gamma.h   |   1 +
+ .../video/mt6785/videox/primary_display.c     | 188 ++++++++++++++++++
+ 3 files changed, 215 insertions(+)
+
+diff --git a/drivers/misc/mediatek/video/common/corr10/ddp_gamma.c b/drivers/misc/mediatek/video/common/corr10/ddp_gamma.c
+index cf9347ee2..c57e61027 100644
+--- a/drivers/misc/mediatek/video/common/corr10/ddp_gamma.c
++++ b/drivers/misc/mediatek/video/common/corr10/ddp_gamma.c
+@@ -1133,6 +1133,32 @@ int disp_ccorr_set_RGB_Gain(int r, int g, int b)
+ 	return ret;
+ }
+ 
++/*
++ * User color matrix (1024 = 1.0, out[i] = sum_j m[i][j] * in[j]). It is
++ * applied before the Android color transform (night light) and the PQ
++ * coefficients, and is re-applied by disp_ccorr_start() on every power
++ * on. With a cmdq handle the registers are written through it; with
++ * NULL the matrix is only stored (display off).
++ */
++int disp_ccorr_set_user_matrix(const int matrix[3][3], void *cmdq)
++{
++	int ret = 0;
++	int i, j;
++
++	mutex_lock(&g_gamma_global_lock);
++	for (i = 0; i < 3; i++)
++		for (j = 0; j < 3; j++)
++			g_rgb_matrix[i][j] = matrix[i][j];
++	if (cmdq)
++		ret = disp_ccorr_write_coef_reg(cmdq, CCORR0_MODULE_NAMING,
++						DISP_CCORR0, 0);
++	mutex_unlock(&g_gamma_global_lock);
++
++	if (cmdq)
++		disp_ccorr_trigger_refresh(DISP_CCORR0);
++	return ret;
++}
++
+ 
+ #ifdef CCORR_SUPPORT_PARTIAL_UPDATE
+ static int _ccorr_partial_update(enum DISP_MODULE_ENUM module,
+diff --git a/drivers/misc/mediatek/video/include/ddp_gamma.h b/drivers/misc/mediatek/video/include/ddp_gamma.h
+index 35e593a11..43d05fd64 100644
+--- a/drivers/misc/mediatek/video/include/ddp_gamma.h
++++ b/drivers/misc/mediatek/video/include/ddp_gamma.h
+@@ -50,6 +50,7 @@ int disp_ccorr_set_color_matrix(void *cmdq,
+ 	int32_t matrix[16], int32_t hint);
+ #endif
+ int disp_ccorr_set_RGB_Gain(int r, int g, int b);
++int disp_ccorr_set_user_matrix(const int matrix[3][3], void *cmdq);
+ 
+ 
+ #endif
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+index 22b61ef86..c13859704 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
++++ b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+@@ -9157,6 +9157,194 @@ static int __init disp_oc_init(void)
+ }
+ late_initcall(disp_oc_init);
+ 
++/*
++ * Display color control (KCAL-like): /sys/kernel/display_color
++ *   red, green, blue  0..256 (256 = 100 %)
++ *   saturation        0..200 % (100 = neutral, 0 = grayscale)
++ *   hue               -180..180 degrees (0 = neutral)
++ *   status            the values and the resulting matrix
++ *
++ * Implemented as a 3x3 matrix in the hardware color correction (CCORR)
++ * engine, in front of Android's color transform (night light, color
++ * modes), so both keep working together. Contrast cannot be done with a
++ * matrix and is not offered.
++ */
++#include <linux/fixp-arith.h>
++#include <linux/math64.h>
++
++static DEFINE_MUTEX(disp_color_lock);
++static int disp_color_rgb[3] = { 256, 256, 256 };
++static int disp_color_sat = 100;
++static int disp_color_hue;
++static int disp_color_matrix[3][3] = {
++	{ 1024, 0, 0 }, { 0, 1024, 0 }, { 0, 0, 1024 } };
++
++/* Rec.709 luma weights, x1000 */
++static const int disp_color_luma[3] = { 213, 715, 72 };
++
++static void disp_color_build_matrix(int out[3][3])
++{
++	/* All in x1000 fixed point */
++	s64 sat[3][3], hue[3][3], tmp;
++	s64 s = disp_color_sat * 10;	/* 100 % -> 1000 */
++	/* cos/sin x1000, rounded (fixp: 0x7fffffff = 1.0) */
++	s64 c = ((s64)fixp_cos32(disp_color_hue) * 1000 + (1LL << 30)) >> 31;
++	s64 n = ((s64)fixp_sin32(disp_color_hue) * 1000 + (1LL << 30)) >> 31;
++	/* Hue rotation (luminance preserving), standard coefficients */
++	static const int hc[3][3] = {
++		{  787, -715,  -72 }, { -213,  285,  -72 }, { -213, -715,  928 } };
++	static const int hs[3][3] = {
++		{ -213, -715,  928 }, {  143,  140, -283 }, { -787,  715,   72 } };
++	int i, j, k;
++
++	for (i = 0; i < 3; i++) {
++		for (j = 0; j < 3; j++) {
++			s64 id = (i == j) ? 1000 : 0;
++
++			/* sat = L + s * (I - L) */
++			sat[i][j] = disp_color_luma[j] +
++				    div_s64(s * (id - disp_color_luma[j]), 1000);
++			hue[i][j] = disp_color_luma[j] +
++				    div_s64(c * hc[i][j] + n * hs[i][j], 1000);
++		}
++	}
++
++	/* out = gain * hue * sat, scaled to 1024 = 1.0 */
++	for (i = 0; i < 3; i++) {
++		for (j = 0; j < 3; j++) {
++			tmp = 0;
++			for (k = 0; k < 3; k++)
++				tmp += hue[i][k] * sat[k][j];
++			/* x1e6 -> x1024, then the channel gain (256 = 1) */
++			tmp = div_s64(tmp * 1024, 1000000);
++			tmp = div_s64(tmp * disp_color_rgb[i], 256);
++			out[i][j] = clamp_t(s64, tmp, -2048, 2047);
++		}
++	}
++}
++
++static int disp_color_apply(void)
++{
++	struct cmdqRecStruct *handle = NULL;
++	int ret = 0;
++
++	disp_color_build_matrix(disp_color_matrix);
++
++	_primary_path_switch_dst_lock();
++	_primary_path_lock(__func__);
++
++	if (pgc->state == DISP_ALIVE &&
++	    disp_helper_get_option(DISP_OPT_USE_CMDQ) &&
++	    !cmdqRecCreate(CMDQ_SCENARIO_PRIMARY_DISP, &handle)) {
++		cmdqRecReset(handle);
++		_cmdq_insert_wait_frame_done_token_mira(handle);
++		if (disp_helper_get_option(DISP_OPT_IDLEMGR_ENTER_ULPS) &&
++		    !primary_display_is_video_mode())
++			primary_display_idlemgr_kick(__func__, 0);
++
++		ret = disp_ccorr_set_user_matrix(
++			(const int (*)[3])disp_color_matrix, handle);
++		_cmdq_flush_config_handle_mira(handle, 0);
++		cmdqRecDestroy(handle);
++	} else {
++		/* Display off: stored, applied on the next power on. */
++		handle = NULL;
++		ret = disp_ccorr_set_user_matrix(
++			(const int (*)[3])disp_color_matrix, NULL);
++	}
++
++	_primary_path_unlock(__func__);
++	_primary_path_switch_dst_unlock();
++	return ret;
++}
++
++static ssize_t disp_color_store_int(const char *buf, size_t count,
++				    int *var, int min, int max)
++{
++	int val;
++
++	if (kstrtoint(buf, 0, &val) || val < min || val > max)
++		return -EINVAL;
++
++	mutex_lock(&disp_color_lock);
++	*var = val;
++	disp_color_apply();
++	mutex_unlock(&disp_color_lock);
++	return count;
++}
++
++#define DISP_COLOR_ATTR(_name, _var, _min, _max)			\
++static ssize_t _name##_show(struct kobject *kobj,			\
++			    struct kobj_attribute *attr, char *buf)	\
++{									\
++	return scnprintf(buf, PAGE_SIZE, "%d\n", _var);			\
++}									\
++static ssize_t _name##_store(struct kobject *kobj,			\
++			     struct kobj_attribute *attr,		\
++			     const char *buf, size_t count)		\
++{									\
++	return disp_color_store_int(buf, count, &_var, _min, _max);	\
++}									\
++static struct kobj_attribute disp_color_##_name##_attr =		\
++	__ATTR(_name, 0644, _name##_show, _name##_store)
++
++DISP_COLOR_ATTR(red, disp_color_rgb[0], 0, 256);
++DISP_COLOR_ATTR(green, disp_color_rgb[1], 0, 256);
++DISP_COLOR_ATTR(blue, disp_color_rgb[2], 0, 256);
++DISP_COLOR_ATTR(saturation, disp_color_sat, 0, 200);
++DISP_COLOR_ATTR(hue, disp_color_hue, -180, 180);
++
++static ssize_t disp_color_status_show(struct kobject *kobj,
++				      struct kobj_attribute *attr, char *buf)
++{
++	ssize_t len;
++	int i;
++
++	mutex_lock(&disp_color_lock);
++	len = scnprintf(buf, PAGE_SIZE,
++			"rgb %d %d %d, saturation %d%%, hue %d\n",
++			disp_color_rgb[0], disp_color_rgb[1],
++			disp_color_rgb[2], disp_color_sat, disp_color_hue);
++	for (i = 0; i < 3; i++)
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++				 "%5d %5d %5d\n", disp_color_matrix[i][0],
++				 disp_color_matrix[i][1],
++				 disp_color_matrix[i][2]);
++	mutex_unlock(&disp_color_lock);
++	return len;
++}
++static struct kobj_attribute disp_color_status_attr =
++	__ATTR(status, 0444, disp_color_status_show, NULL);
++
++static struct attribute *disp_color_attrs[] = {
++	&disp_color_red_attr.attr,
++	&disp_color_green_attr.attr,
++	&disp_color_blue_attr.attr,
++	&disp_color_saturation_attr.attr,
++	&disp_color_hue_attr.attr,
++	&disp_color_status_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group disp_color_group = {
++	.attrs = disp_color_attrs,
++};
++
++static int __init disp_color_init(void)
++{
++	struct kobject *kobj;
++
++	kobj = kobject_create_and_add("display_color", kernel_kobj);
++	if (!kobj)
++		return -ENOMEM;
++	if (sysfs_create_group(kobj, &disp_color_group)) {
++		kobject_put(kobj);
++		return -ENOMEM;
++	}
++	return 0;
++}
++late_initcall(disp_color_init);
++
+ /********************** Legacy DISP API ****************************/
+ UINT32 DISP_GetScreenWidth(void)
+ {
+-- 
+2.43.0
+
