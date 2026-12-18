@@ -8,6 +8,13 @@
 > 0020). Úsala solo en tu propio teléfono y vigila temperatura/batería. Si
 > algo se porta mal, vuelve a la rama `claude/gifted-hamilton-l3joax`.
 
+> ❗ **Gestor de root: tienes que usar SÍ O SÍ la app KernelSU-Next v3.4.0.**
+> El kernel lleva la parte de kernel de KernelSU-Next `v3.4.0-legacy`, cuya
+> versión está ajustada para coincidir exactamente con la app **v3.4.0**.
+> Con otras versiones de la app (más viejas o más nuevas, como la 3.4.2)
+> no funciona bien. Descarga el APK del gestor desde la
+> [release v3.4.0 de KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases/tag/v3.4.0).
+
 El CI (`.github/workflows/build.yml`) aplica todos los `*.patch` de esta
 carpeta con `git am` sobre `lineage-23.2`, añade KernelSU-Next
 (`v3.4.0-legacy`, hook por syscall table + hooks manuales de 0006) y

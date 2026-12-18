@@ -16,6 +16,13 @@ all of it.
 > eye on temperatures while charging. Only Android ROMs based on the
 > LineageOS 23.x begonia device tree are expected to work.
 
+> ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
+> The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is
+> versioned to match the **v3.4.0** manager app exactly. Other manager
+> versions (older or newer, such as 3.4.2) will not work correctly
+> with it. Download the manager APK from the
+> [KernelSU-Next v3.4.0 release](https://github.com/KernelSU-Next/KernelSU-Next/releases/tag/v3.4.0).
+
 The Spanish version of the full documentation is in
 [`patches/README.md`](patches/README.md).
 
@@ -39,7 +46,8 @@ The Spanish version of the full documentation is in
    AnyKernel3 zip.
 2. Back up `boot` in TWRP.
 3. Flash the AnyKernel3 zip in TWRP and reboot.
-4. Optional: install the KernelSU-Next manager to use root, then install
+4. Install the **KernelSU-Next manager v3.4.0** ([release page](https://github.com/KernelSU-Next/KernelSU-Next/releases/tag/v3.4.0),
+   this exact version, see the note above), then install
    the [Begonia Tweaks](ksu-modules/begonia_tweaks) module (and
    [Display OC](ksu-modules/display_oc) if you want the refresh rate
    overclock). To build the module zips, zip the *contents* of each
@@ -51,7 +59,7 @@ To go back, restore the `boot` backup.
 
 **Root**
 - KernelSU-Next `v3.4.0-legacy`, with manual hooks so `su` works for apps
-  on this non-GKI kernel.
+  on this non-GKI kernel. Requires the [v3.4.0 manager](https://github.com/KernelSU-Next/KernelSU-Next/releases/tag/v3.4.0).
 
 **Charging and battery**
 - Charge limit, resume level, power cap (5–18 W), extra thermal guard and
