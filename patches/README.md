@@ -43,6 +43,7 @@ compila `Image.gz-dtb` + módulos.
 | **0029** | **Red + governor**: `fq_codel` como qdisc por defecto, CAKE y PIE disponibles, 8 algoritmos TCP más (bbr sigue por defecto) y el governor `conservative` |
 | **0030** | **Carga inteligente**: `charge_resume` y `temp_resume` eligen en qué % / a qué temperatura vuelve a cargar tras parar por límite o por calor |
 | **0031** ⚠️ | **Overclock de pantalla** opcional (60-70 Hz) en `/sys/kernel/display_oc/refresh_rate`. Nunca se guarda: cada arranque empieza en 60 Hz |
+| **0032** ⚠️ | Overclock: informa a Android del refresco real (si se aplica antes de que arranque la interfaz, con el módulo `display_oc` v2 en `post-fs-data`) |
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
@@ -239,8 +240,10 @@ comprobar con una app de test de refresco (p.ej. testufo.com).
   cuando hayas probado que tu panel lo aguanta.
 - Depende del panel (Tianma/CSOT NT36672A o EBBG FT8719): cada unidad
   aguanta un máximo distinto. Sube de 1 en 1 o de 2 en 2.
-- Android sigue informando 60 Hz: la interfaz y el scroll van con el
-  refresco real, pero juegos con tope de 60 fps seguirán a 60.
+- Android solo lee el refresco al arrancar. Con 0032, si el valor se
+  aplica en `post-fs-data` (módulo `display_oc` v2), Android ve 66 Hz y
+  dibuja a ese ritmo. Cambiarlo con el sistema ya arrancado solo cambia el
+  panel: hay que reiniciar para que Android lo vea.
 - Un reloj MIPI más alto puede causar algo de interferencia con la señal
   móvil en algunas bandas, y gasta un poco más de batería.
 

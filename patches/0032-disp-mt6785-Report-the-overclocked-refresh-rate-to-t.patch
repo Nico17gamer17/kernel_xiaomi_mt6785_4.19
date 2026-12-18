@@ -1,0 +1,76 @@
+From a2eb4466095b51fd4858306d19de7aa94f1db088 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 03:41:53 +0000
+Subject: [PATCH] disp: mt6785: Report the overclocked refresh rate to the
+ composer
+
+When /sys/kernel/display_oc/refresh_rate is above 60, return it as
+vsyncFPS in primary_display_get_info() and keep pgc->lcm_fps in sync,
+so SurfaceFlinger paces frames at the real panel rate instead of the
+60 Hz it learnt at boot. The composer reads it once at start, so the
+rate must be set before it starts (e.g. from post-fs-data).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../video/mt6785/videox/primary_display.c        | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+index 272b80dcd..c552d985e 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
++++ b/drivers/misc/mediatek/video/mt6785/videox/primary_display.c
+@@ -1151,6 +1151,9 @@ static int __maybe_unused fps_monitor_thread(void *data)
+ /************** lcm fps calculate ******************/
+ struct lcm_fps_ctx_t lcm_fps_ctx;
+ 
++/* Refresh rate set through /sys/kernel/display_oc (60 = stock) */
++static unsigned int disp_oc_fps = 60;
++
+ int lcm_fps_ctx_init(struct lcm_fps_ctx_t *fps_ctx)
+ {
+ 	if (fps_ctx->is_inited)
+@@ -8335,6 +8338,12 @@ int primary_display_get_info(struct disp_session_info *info)
+ 	dispif_info->physicalHeightUm = DISP_GetActiveHeightUm();
+ 
+ 	dispif_info->vsyncFPS = lcm_fps_ctx_get(&lcm_fps_ctx);
++	/*
++	 * With the refresh overclock active, report it so the composer and
++	 * SurfaceFlinger pace frames at the real rate instead of 60 Hz.
++	 */
++	if (READ_ONCE(disp_oc_fps) > 60)
++		dispif_info->vsyncFPS = READ_ONCE(disp_oc_fps) * 100;
+ 
+ 	dispif_info->isConnected = 1;
+ 
+@@ -9039,14 +9048,14 @@ int primary_display_mipi_clk_change(unsigned int clk_value)
+  * driver already has). Never persistent: every boot starts at the stock
+  * clock, so a panel that does not like it is fixed by writing 60 or by
+  * rebooting. If the screen is off, the new clock is used on the next
+- * resume. Android keeps reporting 60 Hz.
++ * resume. Android only learns the new rate if it is set before the
++ * composer starts (e.g. from a post-fs-data script).
+  */
+ #define DISP_OC_MIN_FPS	60
+ #define DISP_OC_MAX_FPS	70
+ 
+ static DEFINE_MUTEX(disp_oc_lock);
+ static unsigned int disp_oc_stock_pll;
+-static unsigned int disp_oc_fps = DISP_OC_MIN_FPS;
+ 
+ static ssize_t refresh_rate_show(struct kobject *kobj,
+ 				 struct kobj_attribute *attr, char *buf)
+@@ -9082,8 +9091,9 @@ static ssize_t refresh_rate_store(struct kobject *kobj,
+ 	/* Either way, the resume path programs the clock from the params */
+ 	_primary_path_lock(__func__);
+ 	pgc->plcm->params->dsi.PLL_CLOCK = clk;
++	pgc->lcm_fps = fps * 100;	/* real fps * 100, used for bandwidth */
+ 	_primary_path_unlock(__func__);
+-	disp_oc_fps = fps;
++	WRITE_ONCE(disp_oc_fps, fps);
+ 	mutex_unlock(&disp_oc_lock);
+ 
+ 	DISPCHECK("display_oc: %u Hz, PLL_CLOCK %u (stock %u)\n",
+-- 
+2.43.0
+
