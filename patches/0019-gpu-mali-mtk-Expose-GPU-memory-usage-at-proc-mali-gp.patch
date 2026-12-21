@@ -1,0 +1,118 @@
+From 10d537aec5116020df0917c2311821aef24b3d4a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 21:06:20 +0000
+Subject: [PATCH 19/19] gpu: mali: mtk: Expose GPU memory usage at
+ /proc/mali/gpu_memory
+
+The Mali gpu_memory debugfs node (total VRAM plus per-process usage) is
+gated behind CONFIG_DEBUG_FS, which is disabled on this defconfig, so the
+data is collected in the driver but never surfaced. The existing
+/proc/mali/memory_usage node prints the same figures but in a terse
+"kctx-0x<ptr> <pages> <tgid>" form that is awkward to read.
+
+Add a sibling procfs node, /proc/mali/gpu_memory, built under
+CONFIG_PROC_FS (always enabled) alongside the other /proc/mali entries.
+It reports the device total and each process in a readable table:
+
+    PID            pages         KB       MB
+
+values are derived from kbdev->memdev.used_pages and kctx->used_pages
+(4 KiB pages). The existing memory_usage node is left untouched for
+backward compatibility.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../mtk_platform_common/mtk_platform_common.c | 55 +++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/drivers/gpu/mediatek/gpu_mali/mali_bifrost/mali-r25p0/drivers/gpu/arm/midgard/platform/mtk_platform_common/mtk_platform_common.c b/drivers/gpu/mediatek/gpu_mali/mali_bifrost/mali-r25p0/drivers/gpu/arm/midgard/platform/mtk_platform_common/mtk_platform_common.c
+index cd535a5f8..23e901941 100755
+--- a/drivers/gpu/mediatek/gpu_mali/mali_bifrost/mali-r25p0/drivers/gpu/arm/midgard/platform/mtk_platform_common/mtk_platform_common.c
++++ b/drivers/gpu/mediatek/gpu_mali/mali_bifrost/mali-r25p0/drivers/gpu/arm/midgard/platform/mtk_platform_common/mtk_platform_common.c
+@@ -106,6 +106,7 @@ static int proc_gpu_help_show(struct seq_file *m, void *v)
+ 	seq_puts(m, "	 cat /proc/mali/utilization\n");
+ 	seq_puts(m, "	 cat /proc/mali/frequency\n");
+ 	seq_puts(m, "	 cat /proc/mali/memory_usage\n");
++	seq_puts(m, "	 cat /proc/mali/gpu_memory\n");
+ 	seq_puts(m, "======================================================================\n");
+ 	seq_puts(m, "B.For Fix GPU Frequency:\n");
+ 	seq_puts(m, "	 echo > (450000, 280000) /proc/gpufreq/gpufreq_opp_freq\n");
+@@ -205,6 +206,58 @@ static const struct file_operations kbasep_gpu_memory_usage_debugfs_open = {
+ 	.release = single_release,
+ };
+ 
++/* 1b. GPU memory, human-readable (total + per-process in KB/MB) */
++static int proc_gpu_memory_show(struct seq_file *m, void *v)
++{
++	struct list_head *entry;
++	const struct list_head *kbdev_list;
++
++	kbdev_list = kbase_device_get_list();
++	list_for_each(entry, kbdev_list) {
++		struct kbase_device *kbdev = NULL;
++		struct kbase_context *kctx;
++		unsigned int total_pages;
++
++		kbdev = list_entry(entry, struct kbase_device, entry);
++		total_pages = atomic_read(&(kbdev->memdev.used_pages));
++
++		seq_printf(m, "%s total: %u pages  %u KB  %u MB\n",
++				kbdev->devname,
++				total_pages,
++				total_pages * 4,
++				total_pages / 256);
++		seq_printf(m, "%-8s %12s %10s %8s\n",
++				"PID", "pages", "KB", "MB");
++
++		mutex_lock(&kbdev->kctx_list_lock);
++		list_for_each_entry(kctx, &kbdev->kctx_list, kctx_list_link) {
++			unsigned int pages = atomic_read(&(kctx->used_pages));
++
++			seq_printf(m, "%-8u %12u %10u %8u\n",
++					kctx->tgid,
++					pages,
++					pages * 4,
++					pages / 256);
++		}
++		mutex_unlock(&kbdev->kctx_list_lock);
++	}
++	kbase_device_put_list(kbdev_list);
++
++	return 0;
++}
++
++static int proc_gpu_memory_open(struct inode *in, struct file *file)
++{
++	return single_open(file, proc_gpu_memory_show, NULL);
++}
++
++static const struct file_operations kbasep_gpu_memory_debugfs_fops = {
++	.open	 = proc_gpu_memory_open,
++	.read	 = seq_read,
++	.llseek	 = seq_lseek,
++	.release = single_release,
++};
++
+ /* 2. For GL/CL utilization */
+ static int proc_gpu_utilization_show(struct seq_file *m, void *v)
+ {
+@@ -461,6 +514,7 @@ void proc_mali_register(void)
+ 
+ 	proc_create("help", 0, mali_pentry, &kbasep_gpu_help_debugfs_fops);
+ 	proc_create("memory_usage", 0, mali_pentry, &kbasep_gpu_memory_usage_debugfs_open);
++	proc_create("gpu_memory", 0, mali_pentry, &kbasep_gpu_memory_debugfs_fops);
+ 	proc_create("utilization", 0, mali_pentry, &kbasep_gpu_utilization_debugfs_fops);
+ 	proc_create("frequency", 0, mali_pentry, &kbasep_gpu_frequency_debugfs_fops);
+ 	proc_create("dvfs_enable", S_IRUGO | S_IWUSR, mali_pentry, &kbasep_gpu_dvfs_enable_debugfs_fops);
+@@ -475,6 +529,7 @@ void proc_mali_unregister(void)
+ 
+ 	remove_proc_entry("help", mali_pentry);
+ 	remove_proc_entry("memory_usage", mali_pentry);
++	remove_proc_entry("gpu_memory", mali_pentry);
+ 	/*	  remove_proc_entry("utilization", mali_pentry);*/
+ 	/*	  remove_proc_entry("frequency", mali_pentry);*/
+ 	remove_proc_entry("dvfs_enable", mali_pentry);
+-- 
+2.43.0
+

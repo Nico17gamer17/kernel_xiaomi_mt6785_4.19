@@ -1,0 +1,58 @@
+From ca9dd70ba84972728be9e49a07ccd3f6d5190820 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 20:44:27 +0000
+Subject: [PATCH] gpu: gpufreq: mt6785: Raise begonia (G90T) GPU ceiling to 850
+ MHz
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+begonia is the Helio G90T, which enumerates as MT6785T_SEGMENT. Its
+stock GPU ceiling is OPP index 15 = 806 MHz. Raise it one step to OPP
+index 12 = 850 MHz, a mild ~44 MHz bump.
+
+OPP 12 is an existing, characterised DVFS point (850 MHz at 0.800 V) —
+the same freq/voltage pair the higher-binned G90 parts already run — so
+this unlocks a validated OPP rather than synthesising a new one. The
+full OPP table already lists frequencies up to 900 MHz; only the
+per-segment ceiling index gated it.
+
+The fallback (unknown segment) is moved from 15 to 12 to match. The
+non-T (MT6785, 720 MHz) and MT6783 (570 MHz) segments are weaker bins
+and are left untouched.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/gpu/mediatek/gpufreq/mt6785/mtk_gpufreq_core.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/mediatek/gpufreq/mt6785/mtk_gpufreq_core.c b/drivers/gpu/mediatek/gpufreq/mt6785/mtk_gpufreq_core.c
+index 4a9002a9a..df71c9599 100644
+--- a/drivers/gpu/mediatek/gpufreq/mt6785/mtk_gpufreq_core.c
++++ b/drivers/gpu/mediatek/gpufreq/mt6785/mtk_gpufreq_core.c
+@@ -3033,13 +3033,19 @@ static void __mt_gpufreq_setup_opp_table(
+ 	if (g_segment_id == MT6785U_SEGMENT)
+ 		g_segment_max_opp_idx = 0;
+ 	else if (g_segment_id == MT6785T_SEGMENT)
+-		g_segment_max_opp_idx = 15;
++		/*
++		 * begonia (Helio G90T). Stock ceiling is opp 15 = 806 MHz;
++		 * raise it one notch to opp 12 = 850 MHz. This is an existing,
++		 * characterised OPP (0.800 V, the point the higher G90 bins
++		 * already run at), not a synthesised freq/voltage pair.
++		 */
++		g_segment_max_opp_idx = 12;
+ 	else if (g_segment_id == MT6785_SEGMENT)
+ 		g_segment_max_opp_idx = 21;
+ 	else if (g_segment_id == MT6783_SEGMENT)
+ 		g_segment_max_opp_idx = 30;
+ 	else
+-		g_segment_max_opp_idx = 15;
++		g_segment_max_opp_idx = 12;
+ 
+ 	g_segment_min_opp_idx = NUM_OF_OPP_IDX - 1;
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,101 @@
+From 5eef6b970e90d0d965d60da6254eeae9d2e39071 Mon Sep 17 00:00:00 2001
+From: NikO <niko@localhost>
+Date: Thu, 17 Dec 2026 13:28:58 -0500
+Subject: [PATCH] kernelsu: Add manual su-compat hooks for faccessat, statx and
+ execve
+
+The sys_call_table hooks are not taking effect on this kernel: allowed
+apps still get ENOENT for /system/bin/su on access, stat and exec. Call
+the KernelSU su-compat handlers directly from do_faccessat(), vfs_statx()
+and do_execveat_common() instead, which is the usual approach for
+non-GKI 4.x kernels.
+
+If the table hooks also run, the handlers are idempotent: the path has
+already been rewritten and no longer matches /system/bin/su.
+---
+ fs/exec.c |  4 ++++
+ fs/open.c | 10 ++++++++++
+ fs/stat.c | 10 ++++++++++
+ 3 files changed, 24 insertions(+)
+
+diff --git a/fs/exec.c b/fs/exec.c
+index 19cca6c7b..d132ac303 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1900,6 +1900,8 @@ extern bool ksu_execveat_hook __read_mostly;
+ extern int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
+ 				    struct user_arg_ptr *argv,
+ 				    struct user_arg_ptr *envp, int *flags);
++extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
++					void *argv, void *envp, int *flags);
+ #endif
+ 
+ static int do_execveat_common(int fd, struct filename *filename,
+@@ -1910,6 +1912,8 @@ static int do_execveat_common(int fd, struct filename *filename,
+ #ifdef CONFIG_KSU
+ 	if (unlikely(ksu_execveat_hook))
+ 		ksu_handle_execveat_ksud(&fd, &filename, &argv, &envp, &flags);
++	/* su compat: exec of /system/bin/su by an allowed app -> ksud as root */
++	ksu_handle_execveat_sucompat(&fd, &filename, NULL, NULL, NULL);
+ #endif
+ 	return __do_execve_file(fd, filename, argv, envp, flags, NULL);
+ }
+diff --git a/fs/open.c b/fs/open.c
+index 6a5194e8f..0b93f7424 100644
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -345,6 +345,11 @@ SYSCALL_DEFINE4(fallocate, int, fd, int, mode, loff_t, offset, loff_t, len)
+  * We do this by temporarily clearing all FS-related capabilities and
+  * switching the fsuid/fsgid around to the real ones.
+  */
++#ifdef CONFIG_KSU
++extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
++				int *mode, int *flags);
++#endif
++
+ long do_faccessat(int dfd, const char __user *filename, int mode)
+ {
+ 	const struct cred *old_cred;
+@@ -354,6 +359,11 @@ long do_faccessat(int dfd, const char __user *filename, int mode)
+ 	int res;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW;
+ 
++#ifdef CONFIG_KSU
++	/* su compat: allowed apps see /system/bin/su */
++	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
++#endif
++
+ 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
+ 		return -EINVAL;
+ 
+diff --git a/fs/stat.c b/fs/stat.c
+index 376543199..bf4db5960 100644
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -163,6 +163,11 @@ EXPORT_SYMBOL(vfs_statx_fd);
+  *
+  * 0 will be returned on success, and a -ve error code if unsuccessful.
+  */
++#ifdef CONFIG_KSU
++extern int ksu_handle_stat(int *dfd, const char __user **filename_user,
++			   int *flags);
++#endif
++
+ int vfs_statx(int dfd, const char __user *filename, int flags,
+ 	      struct kstat *stat, u32 request_mask)
+ {
+@@ -170,6 +175,11 @@ int vfs_statx(int dfd, const char __user *filename, int flags,
+ 	int error = -EINVAL;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;
+ 
++#ifdef CONFIG_KSU
++	/* su compat: allowed apps see /system/bin/su */
++	ksu_handle_stat(&dfd, &filename, &flags);
++#endif
++
+ 	if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |
+ 		       AT_EMPTY_PATH | KSTAT_QUERY_FLAGS)) != 0)
+ 		return -EINVAL;
+-- 
+2.43.0
+
