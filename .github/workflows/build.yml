@@ -158,12 +158,16 @@ jobs:
           RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
           . tools/ak3-core.sh;
-          # Only the kernel (Image.gz-dtb) is replaced; ramdisk untouched.
+          # Kernel and device tree are replaced; the ROM's ramdisk and dtbo stay.
+          # The bootloader takes the device tree stored in the boot image, and the
+          # one of a ROM with a 4.14 kernel makes this kernel panic at once.
           split_boot;
           flash_boot;
           AK3
           sed -i 's/^          //' anykernel.sh
           cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image.gz-dtb" .
+          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/dts/mediatek/mt6785.dtb" dtb
+          grep -q mediatek,mt6785-infracfg_ao dtb
           # Not flashed: md_patcher for pox-imei-fixer, matching this kernel.
           mkdir -p pox-imei-fixer
           cp "$GITHUB_WORKSPACE"/imei/md_patcher-*.ko pox-imei-fixer/

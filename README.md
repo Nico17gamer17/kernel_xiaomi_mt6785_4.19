@@ -13,8 +13,12 @@ all of it.
 > ⚠️ **Experimental.** This is the `claude/pox-full-experimental` branch.
 > It is tested on a single phone (AxionOS 2.9, Android 16). Back up your
 > `boot` partition before flashing, use it at your own risk, and keep an
-> eye on temperatures while charging. Only Android ROMs based on the
-> LineageOS 23.x begonia device tree are expected to work.
+> eye on temperatures while charging. The zip also installs the device
+> tree of this kernel in `boot`, so it can start on ROMs that ship a 4.14
+> kernel (checked in an emulator with the `dtbo` of Lunaris-AOSP, not yet on
+> a phone). ROMs other than AxionOS may still miss things such as swap or
+> MTP. Restore the `boot` backup to go back: a 4.14 zip without its own
+> device tree is not enough.
 
 > ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
 > The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is
