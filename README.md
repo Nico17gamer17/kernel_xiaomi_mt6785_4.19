@@ -17,8 +17,8 @@ all of it.
 > tree of this kernel in `boot`, so it can start on ROMs that ship a 4.14
 > kernel (checked in an emulator with the `dtbo` of Lunaris-AOSP, not yet on
 > a phone). ROMs other than AxionOS may still miss things such as swap or
-> MTP. Restore the `boot` backup to go back: a 4.14 zip without its own
-> device tree is not enough.
+> USB OTG storage. Restore the `boot` backup to go back: a 4.14 zip without
+> its own device tree is not enough.
 
 > ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
 > The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is
