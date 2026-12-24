@@ -60,6 +60,40 @@ compila `Image.gz-dtb` + módulos.
 | **0039** | Batería: monitor de consumo `/sys/kernel/battery_monitor` (gasto con pantalla encendida/apagada, %/h, deep sleep) |
 | **0040** | Carga: perfiles `charge_profile` (salud / normal / rápida) en `/sys/kernel/battery_protection` |
 | **0041** | Pantalla: color tipo KCAL `/sys/kernel/display_color` (rojo/verde/azul, saturación, tono) sobre el corrector de color del hardware, compatible con la luz nocturna |
+| **0042** | Arranque: no usar la cabecera de `log_store` si el cargador no la dejó (puntero nulo) |
+| **0043** | UFS: no liberar el gestor de claves de cifrado con la primera cola de disco |
+| **0044** | USB: `extcon-mtk-usb` deshace la conexión si tiene que repetir su inicio (memoria liberada) |
+| **0045** | Memoria: `userfaultfd` apunta el grupo de cada página antes de publicarla. Lo usa el recolector de basura de Android todo el tiempo; descuadraba el recuento y podía escribir en una página ya liberada |
+| **0046** | Planificador: al cambiar el refuerzo de una tarea en marcha, el procesador quedaba marcado como libre y la tarea siguiente borraba el refuerzo (`bucket->value > rq_clamp` en el registro) |
+| **0047** | ROMs de 4.14: controlador `schedtune` sobre `uclamp`. Sin él `init` aborta y el teléfono vuelve a fastboot |
+| **0048** | ROMs de 4.14: `swappiness` hasta 200 (piden 190) |
+| **0049** | ROMs de 4.14: zram se activa solo como swap a los dos minutos si el sistema no lo ha hecho (`zram.autoswap=0` lo quita) |
+| **0050** | ROMs de 4.14: USB con los nombres antiguos (`musb-hdrc`, `usb3_xhci`): adb, archivos y pendrives por OTG |
+| **0051** | ROMs de 4.14: puerto Type-C también en `/sys/class/dual_role_usb` |
+| **0052** | Infrarrojo: `/dev/irtx`, el que usa el servicio de estas ROMs |
+| **0053** | ROMs de 4.14: nodos de refuerzo al tocar y al abrir aplicaciones (`/proc/perfmgr/boost_ctrl`, `cpufreq/mtk`) |
+
+## ROMs hechas para el kernel 4.14 (parches 0047-0053)
+
+LunarisAOSP y otras muchas ROMs de begonia traen un kernel 4.14 y usan
+cosas que este no tenía. Con los parches 0047-0053 el kernel ofrece las
+dos cosas a la vez, así que hay un solo zip. AxionOS, hecha para 4.19,
+usa de todo esto el infrarrojo; lo demás no le estorba.
+
+**Comprobado solo en un emulador**, no en un teléfono. LunarisAOSP 3.14 y
+AxionOS 2.9 arrancan enteras (hasta el asistente de inicio, con SELinux
+estricto) y funcionan: swap, modos USB, pendrive por OTG, infrarrojo (hasta
+el PWM), refuerzo de CPU, batería y temperatura. El emulador **no** tiene módem,
+WiFi, Bluetooth, cámara, sensores, GPU ni el entorno seguro (huella,
+claves de cifrado): eso solo se sabe probándolo.
+
+Los archivos que cifró el kernel 4.14 de Lunaris se leen con este, y al
+revés (probado en ext4 y f2fs), así que por esa parte no hace falta
+formatear para cambiar de uno a otro. El desbloqueo con el entorno seguro
+de verdad está sin probar: haz copia de tus datos.
+
+Si no arranca, restaura en TWRP la copia de Boot de tu ROM: el zip solo
+cambia esa partición.
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 

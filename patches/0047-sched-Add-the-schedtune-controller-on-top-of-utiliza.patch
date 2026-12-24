@@ -1,0 +1,438 @@
+From a47cf74c06231fcb631caf5dbcbb1cc7ae45a806 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:54 +0000
+Subject: [PATCH 47/53] sched: Add the schedtune controller on top of
+ utilization clamping
+
+The systems made for the 4.14 kernel (ro.product.first_api_level up to 28)
+mount the schedtune v1 controller in /dev/stune and take it as essential:
+without it init ends the boot and the phone goes to fastboot, which is why this
+kernel only started on ROMs made for 4.19.
+
+Provide the controller. schedtune.boost becomes a minimum utilization clamp
+and schedtune.prefer_idle the latency_sensitive attribute of uclamp, so it also
+does what it did. A system that does not mount it is not affected.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config |   1 +
+ include/linux/cgroup_subsys.h            |   2 +-
+ include/linux/sched/schedtune.h          |  16 ++
+ init/Kconfig                             |  12 ++
+ kernel/sched/Makefile                    |   1 +
+ kernel/sched/core.c                      |  18 +-
+ kernel/sched/sched.h                     |  10 +
+ kernel/sched/stune_uclamp.c              | 246 +++++++++++++++++++++++
+ 8 files changed, 303 insertions(+), 3 deletions(-)
+ create mode 100644 include/linux/sched/schedtune.h
+ create mode 100644 kernel/sched/stune_uclamp.c
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index a37fcafde..b30ae0d83 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -106,6 +106,7 @@ CONFIG_MTK_SEC_VIDEO_PATH_SUPPORT=y
+ # Scheduler, I/O, Memory & Network
+ CONFIG_UCLAMP_TASK=y
+ CONFIG_UCLAMP_TASK_GROUP=y
++CONFIG_UCLAMP_SCHEDTUNE=y
+ CONFIG_MTK_PERFORMANCE_MODULE=y
+ CONFIG_PROC_UID=y
+ CONFIG_PSI=y
+diff --git a/include/linux/cgroup_subsys.h b/include/linux/cgroup_subsys.h
+index 8996c0925..4c730db18 100644
+--- a/include/linux/cgroup_subsys.h
++++ b/include/linux/cgroup_subsys.h
+@@ -21,7 +21,7 @@ SUBSYS(cpu)
+ SUBSYS(cpuacct)
+ #endif
+ 
+-#if IS_ENABLED(CONFIG_SCHED_TUNE)
++#if IS_ENABLED(CONFIG_SCHED_TUNE) || IS_ENABLED(CONFIG_UCLAMP_SCHEDTUNE)
+ SUBSYS(schedtune)
+ #endif
+ 
+diff --git a/include/linux/sched/schedtune.h b/include/linux/sched/schedtune.h
+new file mode 100644
+index 000000000..33c100c46
+--- /dev/null
++++ b/include/linux/sched/schedtune.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_SCHED_SCHEDTUNE_H
++#define _LINUX_SCHED_SCHEDTUNE_H
++
++#include <linux/errno.h>
++
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++int schedtune_set_hint(const char *group, int pct);
++#else
++static inline int schedtune_set_hint(const char *group, int pct)
++{
++	return -ENOENT;
++}
++#endif
++
++#endif /* _LINUX_SCHED_SCHEDTUNE_H */
+diff --git a/init/Kconfig b/init/Kconfig
+index 96df92625..be086023d 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1178,6 +1178,18 @@ config SCHED_TUNE
+ 
+ 	  If unsure, say N.
+ 
++config UCLAMP_SCHEDTUNE
++	bool "schedtune cgroup controller on top of utilization clamping"
++	depends on UCLAMP_TASK_GROUP
++	depends on !SCHED_TUNE
++	help
++	  Provide the "schedtune" v1 controller that systems made for the 4.14
++	  kernel mount and use at boot, some of which do not start without it.
++	  Its boost is applied as a minimum utilization clamp and its
++	  prefer_idle as the latency_sensitive attribute of uclamp.
++
++	  A system that does not use the controller is not affected.
++
+ config SYSFS_DEPRECATED
+ 	bool "Enable deprecated sysfs features to support old userspace tools"
+ 	depends on SYSFS
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index 1de249b63..dc7899407 100644
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -26,6 +26,7 @@ obj-$(CONFIG_SCHED_AUTOGROUP) += autogroup.o
+ obj-$(CONFIG_SCHEDSTATS) += stats.o
+ obj-$(CONFIG_SCHED_DEBUG) += debug.o
+ obj-$(CONFIG_SCHED_TUNE) += tune.o
++obj-$(CONFIG_UCLAMP_SCHEDTUNE) += stune_uclamp.o
+ obj-$(CONFIG_CGROUP_CPUACCT) += cpuacct.o
+ obj-$(CONFIG_CPU_FREQ) += cpufreq.o
+ obj-$(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) += cpufreq_schedutil.o
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 8542786b4..67962ce06 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -894,6 +894,16 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
+ 	struct uclamp_se uc_req = uclamp_tg_restrict(p, clamp_id);
+ 	struct uclamp_se uc_max = uclamp_default[clamp_id];
+ 
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++	if (clamp_id == UCLAMP_MIN) {
++		unsigned int util_max = uclamp_tg_restrict(p, UCLAMP_MAX).value;
++		unsigned int util_min = min(schedtune_util_min(p), util_max);
++
++		if (util_min > uc_req.value)
++			uclamp_se_set(&uc_req, util_min, false);
++	}
++#endif
++
+ 	/* System default restrictions always apply */
+ 	if (unlikely(uc_req.value > uc_max.value))
+ 		return uc_max;
+@@ -1089,8 +1099,7 @@ static inline void uclamp_rq_reinc_id(struct rq *rq, struct task_struct *p,
+ 		rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
+ }
+ 
+-static inline void
+-uclamp_update_active(struct task_struct *p)
++void uclamp_update_active(struct task_struct *p)
+ {
+ 	enum uclamp_id clamp_id;
+ 	struct rq_flags rf;
+@@ -1314,6 +1323,11 @@ bool uclamp_latency_sensitive(struct task_struct *p)
+ 	struct cgroup_subsys_state *css = task_css(p, cpu_cgrp_id);
+ 	struct task_group *tg;
+ 
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++	if (schedtune_latency_sensitive(p))
++		return true;
++#endif
++
+ 	if (!css)
+ 		return false;
+ 	tg = container_of(css, struct task_group, css);
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index ec4f60992..32fdbe619 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -405,6 +405,10 @@ struct task_group {
+ 	struct uclamp_se	uclamp_req[UCLAMP_CNT];
+ 	/* Effective clamp values used for a task group */
+ 	struct uclamp_se	uclamp[UCLAMP_CNT];
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++	/* Minimum from schedtune_set_hint() */
++	unsigned int		uclamp_hint;
++#endif
+ 	/* Latency-sensitive flag used for a task group */
+ 	unsigned int		latency_sensitive;
+ #endif
+@@ -2341,6 +2345,12 @@ static inline void cpufreq_update_util(struct rq *rq, unsigned int flags) {}
+ 
+ #ifdef CONFIG_UCLAMP_TASK
+ unsigned long uclamp_eff_value(struct task_struct *p, enum uclamp_id clamp_id);
++void uclamp_update_active(struct task_struct *p);
++
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++unsigned int schedtune_util_min(struct task_struct *p);
++bool schedtune_latency_sensitive(struct task_struct *p);
++#endif
+ 
+ /**
+  * uclamp_rq_util_with - clamp @util with @rq and @p effective uclamp values.
+diff --git a/kernel/sched/stune_uclamp.c b/kernel/sched/stune_uclamp.c
+new file mode 100644
+index 000000000..4a4636702
+--- /dev/null
++++ b/kernel/sched/stune_uclamp.c
+@@ -0,0 +1,246 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * "schedtune" cgroup controller on top of utilization clamping
++ *
++ * Systems made for the 4.14 kernel mount this v1 controller in the first
++ * second of the boot and keep every task in one of its groups; some of them
++ * reboot to the bootloader when the mount fails. This kernel has the
++ * replacement of schedtune (cpu.uclamp.*), so give the old knobs their meaning
++ * with it:
++ *
++ *   schedtune.boost        0..100 %  minimum utilization of the group's tasks
++ *   schedtune.prefer_idle  0 or 1    same as cpu.uclamp.latency_sensitive
++ *
++ * What a group asks for is combined with what the cpu controller asks for, and
++ * the maximum clamp of the cpu controller still applies. A group nobody writes
++ * to changes nothing.
++ */
++#include <linux/cgroup.h>
++#include <linux/sched/schedtune.h>
++#include <linux/slab.h>
++
++#include "sched.h"
++
++struct schedtune {
++	struct cgroup_subsys_state css;
++	int boost;			/* percentage, as written */
++	int hint;			/* the same, from schedtune_set_hint() */
++	unsigned int util_min;		/* the largest, as utilization */
++	bool prefer_idle;
++};
++
++static struct schedtune root_schedtune;
++
++static inline struct schedtune *css_st(struct cgroup_subsys_state *css)
++{
++	return css ? container_of(css, struct schedtune, css) : NULL;
++}
++
++unsigned int schedtune_util_min(struct task_struct *p)
++{
++	struct schedtune *st;
++	unsigned int util_min;
++
++	rcu_read_lock();
++	st = css_st(task_css(p, schedtune_cgrp_id));
++	util_min = st ? READ_ONCE(st->util_min) : 0;
++	rcu_read_unlock();
++
++	return max(util_min, READ_ONCE(task_group(p)->uclamp_hint));
++}
++
++bool schedtune_latency_sensitive(struct task_struct *p)
++{
++	struct schedtune *st;
++	bool prefer_idle;
++
++	rcu_read_lock();
++	st = css_st(task_css(p, schedtune_cgrp_id));
++	prefer_idle = st && READ_ONCE(st->prefer_idle);
++	rcu_read_unlock();
++
++	return prefer_idle;
++}
++
++static u64 prefer_idle_read(struct cgroup_subsys_state *css,
++			    struct cftype *cft)
++{
++	return css_st(css)->prefer_idle;
++}
++
++static int prefer_idle_write(struct cgroup_subsys_state *css,
++			     struct cftype *cft, u64 prefer_idle)
++{
++	WRITE_ONCE(css_st(css)->prefer_idle, !!prefer_idle);
++
++	return 0;
++}
++
++static s64 boost_read(struct cgroup_subsys_state *css, struct cftype *cft)
++{
++	return css_st(css)->boost;
++}
++
++static unsigned int pct_to_util(int pct)
++{
++	return DIV_ROUND_CLOSEST(pct * SCHED_CAPACITY_SCALE, 100);
++}
++
++static void set_util_min(struct cgroup_subsys_state *css, unsigned int *dest,
++			 unsigned int util_min)
++{
++	struct css_task_iter it;
++	struct task_struct *p;
++
++	if (util_min == READ_ONCE(*dest))
++		return;
++
++	if (util_min)
++		static_branch_enable(&sched_uclamp_used);
++
++	WRITE_ONCE(*dest, util_min);
++
++	/* the tasks that are running now take the new value too */
++	css_task_iter_start(css, 0, &it);
++	while ((p = css_task_iter_next(&it)))
++		uclamp_update_active(p);
++	css_task_iter_end(&it);
++}
++
++static void schedtune_update(struct schedtune *st)
++{
++	int pct = max(READ_ONCE(st->boost), READ_ONCE(st->hint));
++
++	set_util_min(&st->css, &st->util_min, pct_to_util(pct));
++}
++
++static int boost_write(struct cgroup_subsys_state *css, struct cftype *cft,
++		       s64 boost)
++{
++	struct schedtune *st = css_st(css);
++
++	if (boost < 0 || boost > 100)
++		return -EINVAL;
++
++	WRITE_ONCE(st->boost, boost);
++	schedtune_update(st);
++
++	return 0;
++}
++
++static struct cgroup_subsys_state *
++get_group(struct cgroup_subsys_state *root, const char *group)
++{
++	struct cgroup_subsys_state *pos, *css = NULL;
++	char name[32];
++
++	rcu_read_lock();
++	css_for_each_child(pos, root) {
++		cgroup_name(pos->cgroup, name, sizeof(name));
++		if (!strcmp(name, group) && css_tryget_online(pos)) {
++			css = pos;
++			break;
++		}
++	}
++	rcu_read_unlock();
++
++	return css;
++}
++
++/**
++ * schedtune_set_hint - minimum utilization of a group, from inside the kernel
++ * @group: name of a first level group, or NULL for the root one
++ * @pct: 0..100 %
++ *
++ * For the nodes outside of the controller that act on its groups too. The
++ * systems that mount both controllers have the same groups in both, and it is
++ * in those of the cpu one where they put the tasks, so set it in both. What
++ * schedtune.boost and cpu.uclamp.min hold is not touched; the largest applies.
++ */
++int schedtune_set_hint(const char *group, int pct)
++{
++	struct cgroup_subsys_state *css;
++	int ret = -ENOENT;
++
++	if (pct < 0 || pct > 100)
++		return -EINVAL;
++
++	if (!group) {
++		WRITE_ONCE(root_schedtune.hint, pct);
++		schedtune_update(&root_schedtune);
++		return 0;
++	}
++
++	css = get_group(&root_schedtune.css, group);
++	if (css) {
++		WRITE_ONCE(css_st(css)->hint, pct);
++		schedtune_update(css_st(css));
++		css_put(css);
++		ret = 0;
++	}
++
++	css = get_group(&root_task_group.css, group);
++	if (css) {
++		struct task_group *tg = container_of(css, struct task_group,
++						     css);
++
++		set_util_min(css, &tg->uclamp_hint, pct_to_util(pct));
++		css_put(css);
++		ret = 0;
++	}
++
++	return ret;
++}
++
++static void schedtune_attach(struct cgroup_taskset *tset)
++{
++	struct cgroup_subsys_state *css;
++	struct task_struct *p;
++
++	if (!uclamp_is_used())
++		return;
++
++	cgroup_taskset_for_each(p, css, tset)
++		uclamp_update_active(p);
++}
++
++static struct cgroup_subsys_state *
++schedtune_css_alloc(struct cgroup_subsys_state *parent_css)
++{
++	struct schedtune *st;
++
++	if (!parent_css)
++		return &root_schedtune.css;
++
++	st = kzalloc(sizeof(*st), GFP_KERNEL);
++	if (!st)
++		return ERR_PTR(-ENOMEM);
++
++	return &st->css;
++}
++
++static void schedtune_css_free(struct cgroup_subsys_state *css)
++{
++	kfree(css_st(css));
++}
++
++static struct cftype schedtune_files[] = {
++	{
++		.name = "boost",
++		.read_s64 = boost_read,
++		.write_s64 = boost_write,
++	},
++	{
++		.name = "prefer_idle",
++		.read_u64 = prefer_idle_read,
++		.write_u64 = prefer_idle_write,
++	},
++	{ }	/* terminate */
++};
++
++struct cgroup_subsys schedtune_cgrp_subsys = {
++	.css_alloc	= schedtune_css_alloc,
++	.css_free	= schedtune_css_free,
++	.attach		= schedtune_attach,
++	.legacy_cftypes	= schedtune_files,
++};
+-- 
+2.43.0
+

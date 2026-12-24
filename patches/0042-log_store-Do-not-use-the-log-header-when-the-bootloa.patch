@@ -1,0 +1,34 @@
+From 08e13eb19bb5bac6aeb549af7dc44115db106ca8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:52 +0000
+Subject: [PATCH 42/53] log_store: Do not use the log header when the
+ bootloader left none
+
+set_boot_phase() reads the header without checking it. Without the log_store
+node of the bootloader the first write to /proc/bootprof is a NULL pointer
+access.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/misc/mediatek/log_store/log_store.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/misc/mediatek/log_store/log_store.c b/drivers/misc/mediatek/log_store/log_store.c
+index 000434539..cd73b62f0 100644
+--- a/drivers/misc/mediatek/log_store/log_store.c
++++ b/drivers/misc/mediatek/log_store/log_store.c
+@@ -104,6 +104,10 @@ def CONFIG_MTK_PMIC_COMMON
+ 	}
+ #endif
+ 
++	/* the bootloader did not leave its log header */
++	if (!sram_header || !sram_dram_buff)
++		return;
++
+ 	if ((sram_dram_buff->flag & NEED_SAVE_TO_EMMC) == NEED_SAVE_TO_EMMC) {
+ 		pr_notice("log_store: set boot phase, last boot phase is %d.\n",
+ 		last_boot_phase);
+-- 
+2.43.0
+

@@ -1,0 +1,336 @@
+From d99bbf671577dd0917882024efaea22a69c6e9e0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:56 +0000
+Subject: [PATCH 53/53] perfmgr: Add the hint nodes of the 4.14 kernel
+
+The power service of the ROMs made for 4.14 raises the frequencies and the
+utilization of the groups when one touches the screen or opens an application,
+through nodes that did not exist here, so all of it was lost. Provide them on
+top of frequency QoS and utilization clamping. The hints of a group go to the
+one with that name in both controllers, schedtune and cpu, because it is in
+those of the cpu one where these ROMs put the applications.
+
+Until somebody writes to them they change nothing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/misc/mediatek/performance/Makefile    |   1 +
+ .../performance/boost_ctrl/boostctrl_main.c   |   4 +
+ .../mediatek/performance/include/boost_ctrl.h |   3 +
+ .../misc/mediatek/performance/legacy_hints.c  | 265 ++++++++++++++++++
+ 4 files changed, 273 insertions(+)
+ create mode 100644 drivers/misc/mediatek/performance/legacy_hints.c
+
+diff --git a/drivers/misc/mediatek/performance/Makefile b/drivers/misc/mediatek/performance/Makefile
+index b536bd331..320def14b 100644
+--- a/drivers/misc/mediatek/performance/Makefile
++++ b/drivers/misc/mediatek/performance/Makefile
+@@ -22,6 +22,7 @@ endif
+ obj-y += perfmgr_main.o
+ obj-y += gaming_mode.o
+ obj-y += gaming_mode_compat.o
++obj-$(CONFIG_UCLAMP_SCHEDTUNE) += legacy_hints.o
+ obj-y += base/
+ 
+ #ifeq (,$(findstring mt8,$(CONFIG_MTK_PLATFORM)))
+diff --git a/drivers/misc/mediatek/performance/boost_ctrl/boostctrl_main.c b/drivers/misc/mediatek/performance/boost_ctrl/boostctrl_main.c
+index 7ff5963fe..cdcc31307 100644
+--- a/drivers/misc/mediatek/performance/boost_ctrl/boostctrl_main.c
++++ b/drivers/misc/mediatek/performance/boost_ctrl/boostctrl_main.c
+@@ -21,5 +21,9 @@ int init_boostctrl(struct proc_dir_entry *parent)
+ 
+ 	dram_ctrl_init(bstctrl_root);
+ 
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++	legacy_hints_init(bstctrl_root);
++#endif
++
+ 	return 0;
+ }
+diff --git a/drivers/misc/mediatek/performance/include/boost_ctrl.h b/drivers/misc/mediatek/performance/include/boost_ctrl.h
+index 6d34a45ed..b25a7fa70 100644
+--- a/drivers/misc/mediatek/performance/include/boost_ctrl.h
++++ b/drivers/misc/mediatek/performance/include/boost_ctrl.h
+@@ -18,4 +18,7 @@ void topo_ctrl_exit(void);
+ int get_min_clstr_cap(void);
+ int get_max_clstr_cap(void);
+ 
++/*hint nodes of the 4.14 kernel*/
++int legacy_hints_init(struct proc_dir_entry *parent);
++
+ #endif /* _BOOST_CTRL_H */
+diff --git a/drivers/misc/mediatek/performance/legacy_hints.c b/drivers/misc/mediatek/performance/legacy_hints.c
+new file mode 100644
+index 000000000..12de2b5ca
+--- /dev/null
++++ b/drivers/misc/mediatek/performance/legacy_hints.c
+@@ -0,0 +1,265 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Performance hint nodes of the 4.14 kernel
++ *
++ * The power service of the systems made for that kernel raises the clocks
++ * and the utilization of the app on screen while the user touches it, and
++ * while an app starts, through these nodes:
++ *
++ *   /sys/devices/system/cpu/cpufreq/mtk/{l,b}cluster_{min,max}_freq
++ *	kHz for the little and the big cluster, -1 for no limit
++ *   /proc/perfmgr/boost_ctrl/eas_ctrl/perfserv_*
++ *	minimum utilization, 0..100 %, of all the tasks or of the foreground,
++ *	background or top-app group
++ *   /proc/perfmgr/boost_ctrl/eas_ctrl/m_sched_migrate_cost_n
++ *	nanoseconds, as in kernel.sched_migration_cost_ns
++ *
++ * Without them those hints are lost and the phone feels slower than it is.
++ * Here they are on top of what this kernel has for the same: frequency QoS and
++ * utilization clamping. Until somebody writes to them they change nothing.
++ */
++#define pr_fmt(fmt) "legacy_hints: " fmt
++
++#include <linux/cpufreq.h>
++#include <linux/kobject.h>
++#include <linux/module.h>
++#include <linux/pm_qos.h>
++#include <linux/proc_fs.h>
++#include <linux/sched/schedtune.h>
++#include <linux/sched/sysctl.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++
++#include "boost_ctrl.h"
++
++/* ---- cluster limits ---- */
++
++struct cluster_limit {
++	struct kobj_attribute attr;
++	struct freq_qos_request req;
++	unsigned int cpu;
++	enum freq_qos_req_type type;
++	int khz;
++};
++
++static DEFINE_MUTEX(limit_lock);
++
++static ssize_t limit_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	struct cluster_limit *l = container_of(attr, struct cluster_limit,
++					       attr);
++
++	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(l->khz));
++}
++
++static ssize_t limit_store(struct kobject *kobj, struct kobj_attribute *attr,
++			   const char *buf, size_t count)
++{
++	struct cluster_limit *l = container_of(attr, struct cluster_limit,
++					       attr);
++	int khz, ret;
++
++	ret = kstrtoint(buf, 0, &khz);
++	if (ret)
++		return ret;
++	if (khz < -1)
++		return -EINVAL;
++
++	mutex_lock(&limit_lock);
++	ret = freq_qos_update_request(&l->req, khz >= 0 ? khz :
++				      l->type == FREQ_QOS_MIN ?
++				      FREQ_QOS_MIN_DEFAULT_VALUE :
++				      FREQ_QOS_MAX_DEFAULT_VALUE);
++	if (ret >= 0)
++		WRITE_ONCE(l->khz, khz);
++	mutex_unlock(&limit_lock);
++
++	return ret < 0 ? ret : count;
++}
++
++#define CLUSTER_LIMIT(_name, _cpu, _type)				\
++	{								\
++		.attr = __ATTR(_name, 0644, limit_show, limit_store),	\
++		.cpu = _cpu, .type = _type, .khz = -1,			\
++	}
++
++static struct cluster_limit limits[] = {
++	CLUSTER_LIMIT(lcluster_min_freq, 0, FREQ_QOS_MIN),
++	CLUSTER_LIMIT(lcluster_max_freq, 0, FREQ_QOS_MAX),
++	CLUSTER_LIMIT(bcluster_min_freq, 6, FREQ_QOS_MIN),
++	CLUSTER_LIMIT(bcluster_max_freq, 6, FREQ_QOS_MAX),
++};
++
++static int __init legacy_limits_init(void)
++{
++	struct cpufreq_policy *policy;
++	struct kobject *dir;
++	int i, ret;
++
++	policy = cpufreq_cpu_get(0);
++	if (!policy)
++		return -ENODEV;
++
++	/* next to policy0 and policy6 */
++	dir = kobject_create_and_add("mtk", policy->kobj.parent);
++	cpufreq_cpu_put(policy);
++	if (!dir)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(limits); i++) {
++		struct cluster_limit *l = &limits[i];
++
++		policy = cpufreq_cpu_get(l->cpu);
++		if (!policy) {
++			pr_warn("no cpufreq policy for CPU%u\n", l->cpu);
++			continue;
++		}
++
++		/* the policies of this SoC are never freed */
++		ret = freq_qos_add_request(&policy->constraints, &l->req,
++					   l->type, l->type == FREQ_QOS_MIN ?
++					   FREQ_QOS_MIN_DEFAULT_VALUE :
++					   FREQ_QOS_MAX_DEFAULT_VALUE);
++		cpufreq_cpu_put(policy);
++		if (ret < 0) {
++			pr_warn("%s: %d\n", l->attr.attr.name, ret);
++			continue;
++		}
++
++		sysfs_attr_init(&l->attr.attr);
++		ret = sysfs_create_file(dir, &l->attr.attr);
++		if (ret)
++			freq_qos_remove_request(&l->req);
++	}
++
++	return 0;
++}
++late_initcall_sync(legacy_limits_init);
++
++/* ---- utilization of the groups ---- */
++
++struct util_hint {
++	const char *name;
++	const char *group;		/* NULL: all the tasks */
++	int pct;
++};
++
++/*
++ * There was a node with the boost and another one with the clamp of each group;
++ * here both are the same clamp, and the larger one is what the group gets.
++ */
++static struct util_hint hints[] = {
++	{ "perfserv_uclamp_min" },
++	{ "perfserv_fg_uclamp_min", "foreground" },
++	{ "perfserv_bg_uclamp_min", "background" },
++	{ "perfserv_ta_uclamp_min", "top-app" },
++	{ "perfserv_fg_boost", "foreground" },
++	{ "perfserv_bg_boost", "background" },
++	{ "perfserv_ta_boost", "top-app" },
++};
++
++static DEFINE_MUTEX(hint_lock);
++
++static int hint_show(struct seq_file *m, void *v)
++{
++	struct util_hint *h = m->private;
++
++	seq_printf(m, "%d\n", READ_ONCE(h->pct));
++
++	return 0;
++}
++
++static int hint_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, hint_show, PDE_DATA(inode));
++}
++
++static ssize_t hint_write(struct file *file, const char __user *buf,
++			  size_t count, loff_t *pos)
++{
++	struct util_hint *h = PDE_DATA(file_inode(file));
++	int i, pct, ret, old, max_pct = 0;
++
++	ret = kstrtoint_from_user(buf, count, 0, &pct);
++	if (ret)
++		return ret;
++	/* the old boost took up to 3000 to mean "as fast as possible" */
++	pct = clamp(pct, 0, 100);
++
++	mutex_lock(&hint_lock);
++	old = h->pct;
++	WRITE_ONCE(h->pct, pct);
++	for (i = 0; i < ARRAY_SIZE(hints); i++)
++		if (hints[i].group == h->group ||
++		    (hints[i].group && h->group &&
++		     !strcmp(hints[i].group, h->group)))
++			max_pct = max(max_pct, hints[i].pct);
++	ret = schedtune_set_hint(h->group, max_pct);
++	if (ret)
++		WRITE_ONCE(h->pct, old);
++	mutex_unlock(&hint_lock);
++
++	return ret ? ret : count;
++}
++
++static const struct file_operations hint_fops = {
++	.open = hint_open,
++	.read = seq_read,
++	.write = hint_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int migrate_cost_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "%u\n", sysctl_sched_migration_cost);
++
++	return 0;
++}
++
++static int migrate_cost_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, migrate_cost_show, NULL);
++}
++
++static ssize_t migrate_cost_write(struct file *file, const char __user *buf,
++				  size_t count, loff_t *pos)
++{
++	unsigned int ns;
++	int ret;
++
++	ret = kstrtouint_from_user(buf, count, 0, &ns);
++	if (ret)
++		return ret;
++	if (ns > NSEC_PER_SEC)
++		return -EINVAL;
++
++	WRITE_ONCE(sysctl_sched_migration_cost, ns);
++
++	return count;
++}
++
++static const struct file_operations migrate_cost_fops = {
++	.open = migrate_cost_open,
++	.read = seq_read,
++	.write = migrate_cost_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++int legacy_hints_init(struct proc_dir_entry *parent)
++{
++	struct proc_dir_entry *dir = proc_mkdir("eas_ctrl", parent);
++	int i;
++
++	if (!dir)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(hints); i++)
++		proc_create_data(hints[i].name, 0644, dir, &hint_fops,
++				 &hints[i]);
++	proc_create("m_sched_migrate_cost_n", 0644, dir, &migrate_cost_fops);
++
++	return 0;
++}
+-- 
+2.43.0
+

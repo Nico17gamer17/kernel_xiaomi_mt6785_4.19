@@ -1,0 +1,339 @@
+From 4edb3fb95ff0bbd85c8d95c5c73c9e7675c0711e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:54 +0000
+Subject: [PATCH 49/53] zram: Set up a swap when the system does not
+
+The 4.14 kernel of some ROMs makes its own swap device and activates it, so
+their fstab has none and with this kernel they had no swap at all. Two minutes
+after the boot, if there is no swap and nobody has used zram0, activate it with
+55 % of the memory, as the ROMs made for 4.19 do.
+
+It is done as init and in its context, which the SELinux policies already
+allow, and not by turning SELinux permissive as those kernels do.
+
+zram.autoswap=0 turns it off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config |   1 +
+ drivers/block/zram/Kconfig               |  11 ++
+ drivers/block/zram/zram_drv.c            | 149 +++++++++++++++++++++--
+ include/linux/swap.h                     |   1 +
+ mm/swapfile.c                            |  42 +++++--
+ 5 files changed, 185 insertions(+), 19 deletions(-)
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index b30ae0d83..3ac80d73f 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -107,6 +107,7 @@ CONFIG_MTK_SEC_VIDEO_PATH_SUPPORT=y
+ CONFIG_UCLAMP_TASK=y
+ CONFIG_UCLAMP_TASK_GROUP=y
+ CONFIG_UCLAMP_SCHEDTUNE=y
++CONFIG_ZRAM_AUTOSWAP=y
+ CONFIG_MTK_PERFORMANCE_MODULE=y
+ CONFIG_PROC_UID=y
+ CONFIG_PSI=y
+diff --git a/drivers/block/zram/Kconfig b/drivers/block/zram/Kconfig
+index 99a2c60c7..fa43d42e7 100644
+--- a/drivers/block/zram/Kconfig
++++ b/drivers/block/zram/Kconfig
+@@ -39,3 +39,14 @@ config ZRAM_MEMORY_TRACKING
+ 	  /sys/kernel/debug/zram/zramX/block_state.
+ 
+ 	  See Documentation/blockdev/zram.txt for more information.
++
++config ZRAM_AUTOSWAP
++	bool "Use zram0 as swap when the system sets up none"
++	depends on ZRAM=y && SWAP
++	help
++	  Two minutes after the boot, if there is no swap and nobody has used
++	  zram0, make it the swap. It is for the systems made for a kernel
++	  that activates its own swap (vbswap), whose fstab has none.
++
++	  A system that sets up its swap is not affected. It can be turned off
++	  with zram.autoswap=0.
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index 5c3d27e84..91387ac23 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -33,6 +33,10 @@
+ #include <linux/sysfs.h>
+ #include <linux/debugfs.h>
+ #include <linux/cpuhotplug.h>
++#include <linux/pid_namespace.h>
++#include <linux/sched/task.h>
++#include <linux/swap.h>
++#include <linux/task_work.h>
+ 
+ #include "zram_drv.h"
+ 
+@@ -1712,18 +1716,11 @@ static void zram_reset_device(struct zram *zram)
+ 	reset_bdev(zram);
+ }
+ 
+-static ssize_t disksize_store(struct device *dev,
+-		struct device_attribute *attr, const char *buf, size_t len)
++static int zram_set_disksize(struct zram *zram, u64 disksize)
+ {
+-	u64 disksize;
+ 	struct zcomp *comp;
+-	struct zram *zram = dev_to_zram(dev);
+ 	int err;
+ 
+-	disksize = memparse(buf, NULL);
+-	if (!disksize)
+-		return -EINVAL;
+-
+ 	down_write(&zram->init_lock);
+ 	if (init_done(zram)) {
+ 		pr_info("Cannot change disksize for initialized device\n");
+@@ -1752,7 +1749,7 @@ static ssize_t disksize_store(struct device *dev,
+ 	revalidate_disk(zram->disk);
+ 	up_write(&zram->init_lock);
+ 
+-	return len;
++	return 0;
+ 
+ out_free_meta:
+ 	zram_meta_free(zram, disksize);
+@@ -1761,6 +1758,21 @@ static ssize_t disksize_store(struct device *dev,
+ 	return err;
+ }
+ 
++static ssize_t disksize_store(struct device *dev,
++		struct device_attribute *attr, const char *buf, size_t len)
++{
++	u64 disksize;
++	int err;
++
++	disksize = memparse(buf, NULL);
++	if (!disksize)
++		return -EINVAL;
++
++	err = zram_set_disksize(dev_to_zram(dev), disksize);
++
++	return err ? err : len;
++}
++
+ static ssize_t reset_store(struct device *dev,
+ 		struct device_attribute *attr, const char *buf, size_t len)
+ {
+@@ -2096,6 +2108,125 @@ static void destroy_devices(void)
+ 	cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
+ }
+ 
++#ifdef CONFIG_ZRAM_AUTOSWAP
++/*
++ * Swap for the systems that do not set it up
++ *
++ * The 4.14 kernels that some systems for these phones come with make a swap
++ * device and activate it by themselves, so those systems have no swap in their
++ * fstab and nothing in them says so: with another kernel they silently run
++ * without it. When the boot is long over, there is no swap and nobody has
++ * touched zram0, do here what the others do with swapon_all.
++ *
++ * It runs as init, in its context: init is who does this in the other systems,
++ * and so the security policy allows it, with nothing to relax.
++ */
++static bool autoswap = true;
++module_param(autoswap, bool, 0644);
++MODULE_PARM_DESC(autoswap, "Use zram0 as swap if the system sets up none");
++
++static unsigned int autoswap_percent = 55;
++module_param(autoswap_percent, uint, 0644);
++MODULE_PARM_DESC(autoswap_percent, "Size of that swap, in % of the memory");
++
++#define AUTOSWAP_DELAY	(120 * HZ)
++#define AUTOSWAP_PATH	"/dev/block/zram0"
++
++static int autoswap_write_header(u64 disksize)
++{
++	union swap_header *header;
++	struct file *file;
++	loff_t pos = 0;
++	ssize_t ret;
++
++	header = (void *)get_zeroed_page(GFP_KERNEL);
++	if (!header)
++		return -ENOMEM;
++
++	header->info.version = 1;
++	header->info.last_page = (disksize >> PAGE_SHIFT) - 1;
++	memcpy(header->magic.magic, "SWAPSPACE2", 10);
++
++	file = filp_open(AUTOSWAP_PATH, O_RDWR | O_LARGEFILE, 0);
++	if (IS_ERR(file)) {
++		ret = PTR_ERR(file);
++		goto out;
++	}
++
++	ret = kernel_write(file, header, PAGE_SIZE, &pos);
++	if (ret == PAGE_SIZE)
++		ret = vfs_fsync(file, 0);
++	else if (ret >= 0)
++		ret = -EIO;
++	filp_close(file, NULL);
++out:
++	free_page((unsigned long)header);
++
++	return ret;
++}
++
++static void autoswap_run(struct callback_head *work)
++{
++	struct zram *zram;
++	u64 disksize;
++	int ret;
++
++	mutex_lock(&zram_index_mutex);
++	zram = idr_find(&zram_index_idr, 0);
++	mutex_unlock(&zram_index_mutex);
++
++	if (!zram || init_done(zram) || total_swap_pages)
++		return;
++
++	disksize = PAGE_ALIGN(div_u64((u64)totalram_pages << PAGE_SHIFT, 100) *
++			      clamp(autoswap_percent, 10U, 200U));
++	ret = zram_set_disksize(zram, disksize);
++	if (ret)
++		return;
++
++	ret = autoswap_write_header(disksize);
++	if (!ret)
++		ret = kern_swapon(AUTOSWAP_PATH, 0);
++	if (ret) {
++		pr_warn("autoswap: %d\n", ret);
++		zram_reset_device(zram);
++		return;
++	}
++
++	pr_info("autoswap: the system had no swap, zram0 is it now\n");
++}
++
++static struct callback_head autoswap_twork;
++
++static void autoswap_check(struct work_struct *work)
++{
++	struct task_struct *init;
++
++	if (!autoswap || total_swap_pages)
++		return;
++
++	init_task_work(&autoswap_twork, autoswap_run);
++
++	rcu_read_lock();
++	init = init_pid_ns.child_reaper;
++	get_task_struct(init);
++	rcu_read_unlock();
++
++	/* runs the next time init is about to return to user mode */
++	task_work_add(init, &autoswap_twork, true);
++	put_task_struct(init);
++}
++static DECLARE_DELAYED_WORK(autoswap_work, autoswap_check);
++
++static int __init autoswap_init(void)
++{
++	schedule_delayed_work(&autoswap_work, AUTOSWAP_DELAY);
++
++	return 0;
++}
++late_initcall(autoswap_init);
++#endif /* CONFIG_ZRAM_AUTOSWAP */
++
+ static int __init zram_init(void)
+ {
+ 	int ret;
+diff --git a/include/linux/swap.h b/include/linux/swap.h
+index 198078939..529d72a98 100644
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -361,6 +361,7 @@ extern unsigned long mem_cgroup_shrink_node(struct mem_cgroup *mem,
+ 						unsigned long *nr_scanned);
+ extern unsigned long shrink_all_memory(unsigned long nr_pages);
+ extern int vm_swappiness;
++extern int kern_swapon(const char *path, int swap_flags);
+ extern int remove_mapping(struct address_space *mapping, struct page *page);
+ extern unsigned long vm_total_pages;
+ 
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+index eee002322..a8ae5cfe2 100644
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -3102,10 +3102,9 @@ static bool swap_discardable(struct swap_info_struct *si)
+ 	return true;
+ }
+ 
+-SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
++static int do_swapon(struct filename *name, int swap_flags)
+ {
+ 	struct swap_info_struct *p;
+-	struct filename *name;
+ 	struct file *swap_file = NULL;
+ 	struct address_space *mapping;
+ 	int prio;
+@@ -3136,12 +3135,6 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 
+ 	INIT_WORK(&p->discard_work, swap_discard_work);
+ 
+-	name = getname(specialfile);
+-	if (IS_ERR(name)) {
+-		error = PTR_ERR(name);
+-		name = NULL;
+-		goto bad_swap;
+-	}
+ 	swap_file = file_open_name(name, O_RDWR|O_LARGEFILE, 0);
+ 	if (IS_ERR(swap_file)) {
+ 		error = PTR_ERR(swap_file);
+@@ -3350,8 +3343,6 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 		kunmap(page);
+ 		put_page(page);
+ 	}
+-	if (name)
+-		putname(name);
+ 	if (inode)
+ 		inode_unlock(inode);
+ 	if (!error)
+@@ -3359,6 +3350,37 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 	return error;
+ }
+ 
++SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
++{
++	struct filename *name = getname(specialfile);
++	int error;
++
++	if (IS_ERR(name))
++		return PTR_ERR(name);
++
++	error = do_swapon(name, swap_flags);
++	putname(name);
++
++	return error;
++}
++
++#ifdef CONFIG_ZRAM_AUTOSWAP
++/* the same for a caller in the kernel, with the credentials of the task */
++int kern_swapon(const char *path, int swap_flags)
++{
++	struct filename *name = getname_kernel(path);
++	int error;
++
++	if (IS_ERR(name))
++		return PTR_ERR(name);
++
++	error = do_swapon(name, swap_flags);
++	putname(name);
++
++	return error;
++}
++#endif
++
+ void si_swapinfo(struct sysinfo *val)
+ {
+ 	unsigned int type;
+-- 
+2.43.0
+

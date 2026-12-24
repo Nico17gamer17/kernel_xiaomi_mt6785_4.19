@@ -1,0 +1,236 @@
+From 79b7ec3a28c91da1374928abb7314903b597e9bf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:55 +0000
+Subject: [PATCH 50/53] usb: Keep the names of the 4.14 kernel for the systems
+ that use them
+
+The ROMs made for 4.14 bind the gadget to musb-hdrc, the name that the
+controller had with the old driver. Here it is named after its node, so they had
+no USB: neither adb nor file transfer. Accept both names for the only
+controller there is.
+
+They also mount only the USB drives under /sys/devices/platform/usb3_xhci,
+where that kernel had the host side; here it is a child of the controller. When
+the gadget has been bound with the old name, and only then, register the xHCI
+device there, with a device link to keep the suspend order. Nothing changes on
+the ROMs made for 4.19.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/usb/gadget/udc/core.c | 35 ++++++++++++++++++++-
+ drivers/usb/mtu3/mtu3.h       |  2 ++
+ drivers/usb/mtu3/mtu3_dr.c    |  5 ++-
+ drivers/usb/mtu3/mtu3_dr.h    | 10 ++++++
+ drivers/usb/mtu3/mtu3_host.c  | 57 ++++++++++++++++++++++++++++++++++-
+ include/linux/usb/gadget.h    |  3 ++
+ 6 files changed, 107 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+index 892abfc7e..1bb786435 100644
+--- a/drivers/usb/gadget/udc/core.c
++++ b/drivers/usb/gadget/udc/core.c
+@@ -1422,6 +1422,39 @@ static int udc_bind_to_driver(struct usb_udc *udc, struct usb_gadget_driver *dri
+ 	return ret;
+ }
+ 
++static bool legacy_udc_name;
++
++/**
++ * usb_gadget_legacy_udc_name - does the system know the UDC by its old name?
++ *
++ * True once a gadget has been bound to "musb-hdrc". Only the systems made for
++ * the 4.14 kernel of these phones do it, so it tells the others apart.
++ */
++bool usb_gadget_legacy_udc_name(void)
++{
++	return READ_ONCE(legacy_udc_name);
++}
++EXPORT_SYMBOL_GPL(usb_gadget_legacy_udc_name);
++
++/*
++ * Systems made for the 4.14 kernel of these phones ask for the controller by
++ * the name it had with the old driver. The device tree of this kernel names it
++ * after its node, so take both names for the only controller there is.
++ */
++static bool udc_name_matches(const char *name, struct usb_udc *udc)
++{
++	if (!strcmp(name, dev_name(&udc->dev)))
++		return true;
++
++	if (!IS_ENABLED(CONFIG_USB_MTU3) || strcmp(name, "musb-hdrc") ||
++	    !list_is_singular(&udc_list))
++		return false;
++
++	WRITE_ONCE(legacy_udc_name, true);
++
++	return true;
++}
++
+ int usb_gadget_probe_driver(struct usb_gadget_driver *driver)
+ {
+ 	struct usb_udc		*udc = NULL;
+@@ -1433,7 +1466,7 @@ int usb_gadget_probe_driver(struct usb_gadget_driver *driver)
+ 	mutex_lock(&udc_lock);
+ 	if (driver->udc_name) {
+ 		list_for_each_entry(udc, &udc_list, list) {
+-			ret = strcmp(driver->udc_name, dev_name(&udc->dev));
++			ret = !udc_name_matches(driver->udc_name, udc);
+ 			if (!ret)
+ 				break;
+ 		}
+diff --git a/drivers/usb/mtu3/mtu3.h b/drivers/usb/mtu3/mtu3.h
+index bd60edf17..e16575e06 100644
+--- a/drivers/usb/mtu3/mtu3.h
++++ b/drivers/usb/mtu3/mtu3.h
+@@ -326,6 +326,8 @@ struct ssusb_mtk {
+ 	bool spm_mgr;
+ 	/* u2 cdp */
+ 	struct work_struct dp_work;
++	/* xHCI device when it has the name of the 4.14 kernel */
++	struct platform_device *legacy_xhci;
+ };
+ 
+ /**
+diff --git a/drivers/usb/mtu3/mtu3_dr.c b/drivers/usb/mtu3/mtu3_dr.c
+index 4ffa4891d..4f7ab6dde 100644
+--- a/drivers/usb/mtu3/mtu3_dr.c
++++ b/drivers/usb/mtu3/mtu3_dr.c
+@@ -484,8 +484,7 @@ static int ssusb_role_sw_set(struct device *dev, enum usb_role role)
+ 				ssusb_ip_sw_reset(ssusb);
+ 				ssusb_host_enable(ssusb);
+ 				/* register host driver */
+-				of_platform_populate(dev->of_node,
+-						NULL, NULL, dev);
++				ssusb_host_add_xhci(ssusb);
+ 			}
+ 			ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
+ 			ssusb_set_mailbox(otg_sx, MTU3_ID_GROUND);
+@@ -502,7 +501,7 @@ static int ssusb_role_sw_set(struct device *dev, enum usb_role role)
+ 			ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
+ 			if (ssusb->clk_mgr) {
+ 				/* unregister host driver */
+-				of_platform_depopulate(dev);
++				ssusb_host_del_xhci(ssusb);
+ 				ssusb_set_mailbox(otg_sx, MTU3_ID_FLOAT);
+ 				ssusb_ip_sleep(ssusb);
+ 				ssusb_phy_power_off(ssusb);
+diff --git a/drivers/usb/mtu3/mtu3_dr.h b/drivers/usb/mtu3/mtu3_dr.h
+index 5e58c4dbd..c8a168118 100644
+--- a/drivers/usb/mtu3/mtu3_dr.h
++++ b/drivers/usb/mtu3/mtu3_dr.h
+@@ -14,6 +14,8 @@
+ 
+ int ssusb_host_init(struct ssusb_mtk *ssusb, struct device_node *parent_dn);
+ void ssusb_host_exit(struct ssusb_mtk *ssusb);
++int ssusb_host_add_xhci(struct ssusb_mtk *ssusb);
++void ssusb_host_del_xhci(struct ssusb_mtk *ssusb);
+ int ssusb_wakeup_of_property_parse(struct ssusb_mtk *ssusb,
+ 				struct device_node *dn);
+ int ssusb_host_enable(struct ssusb_mtk *ssusb);
+@@ -38,6 +40,14 @@ static inline int ssusb_wakeup_of_property_parse(
+ 	return 0;
+ }
+ 
++static inline int ssusb_host_add_xhci(struct ssusb_mtk *ssusb)
++{
++	return 0;
++}
++
++static inline void ssusb_host_del_xhci(struct ssusb_mtk *ssusb)
++{}
++
+ static inline int ssusb_host_enable(struct ssusb_mtk *ssusb)
+ {
+ 	return 0;
+diff --git a/drivers/usb/mtu3/mtu3_host.c b/drivers/usb/mtu3/mtu3_host.c
+index 9d112f0ba..0c5734a91 100644
+--- a/drivers/usb/mtu3/mtu3_host.c
++++ b/drivers/usb/mtu3/mtu3_host.c
+@@ -229,6 +229,61 @@ static void ssusb_host_cleanup(struct ssusb_mtk *ssusb)
+ 	ssusb_host_disable(ssusb, false);
+ }
+ 
++/*
++ * In the 4.14 kernel of these phones the host side was the platform device
++ * usb3_xhci, and the systems made for it only mount the drives found under it.
++ */
++static const struct of_dev_auxdata legacy_xhci_name[] = {
++	OF_DEV_AUXDATA("mediatek,mtk-xhci", 0x11200000, "usb3_xhci", NULL),
++	{ }
++};
++
++/* register the xHCI device, which starts the host driver */
++int ssusb_host_add_xhci(struct ssusb_mtk *ssusb)
++{
++	struct device *dev = ssusb->dev;
++	struct platform_device *xhci;
++	struct device_node *np;
++	int ret;
++
++	if (!usb_gadget_legacy_udc_name())
++		return of_platform_populate(dev->of_node, NULL, NULL, dev);
++
++	ret = of_platform_populate(dev->of_node, NULL, legacy_xhci_name, NULL);
++	if (ret)
++		return ret;
++
++	np = of_get_compatible_child(dev->of_node, "mediatek,mtk-xhci");
++	xhci = np ? of_find_device_by_node(np) : NULL;
++	of_node_put(np);
++	if (!xhci)
++		return -ENODEV;
++
++	/* not being its child, it still has to be suspended before this one */
++	if (!device_link_add(&xhci->dev, dev, DL_FLAG_STATELESS))
++		dev_warn(dev, "no link with %s\n", dev_name(&xhci->dev));
++
++	/* the reference is dropped in ssusb_host_del_xhci() */
++	ssusb->legacy_xhci = xhci;
++
++	return 0;
++}
++
++void ssusb_host_del_xhci(struct ssusb_mtk *ssusb)
++{
++	struct platform_device *xhci = ssusb->legacy_xhci;
++
++	if (!xhci) {
++		of_platform_depopulate(ssusb->dev);
++		return;
++	}
++
++	ssusb->legacy_xhci = NULL;
++	of_platform_device_destroy(&xhci->dev, NULL);
++	of_node_clear_flag(ssusb->dev->of_node, OF_POPULATED_BUS);
++	put_device(&xhci->dev);
++}
++
+ /*
+  * If host supports multiple ports, the VBUSes(5V) of ports except port0
+  * which supports OTG are better to be enabled by default in DTS.
+@@ -256,6 +311,6 @@ int ssusb_host_init(struct ssusb_mtk *ssusb, struct device_node *parent_dn)
+ 
+ void ssusb_host_exit(struct ssusb_mtk *ssusb)
+ {
+-	of_platform_depopulate(ssusb->dev);
++	ssusb_host_del_xhci(ssusb);
+ 	ssusb_host_cleanup(ssusb);
+ }
+diff --git a/include/linux/usb/gadget.h b/include/linux/usb/gadget.h
+index d2ce6f528..8c939f78b 100644
+--- a/include/linux/usb/gadget.h
++++ b/include/linux/usb/gadget.h
+@@ -800,6 +800,9 @@ struct usb_gadget_driver {
+  */
+ int usb_gadget_probe_driver(struct usb_gadget_driver *driver);
+ 
++/* has a gadget been bound with the name of the UDC in the 4.14 kernel? */
++bool usb_gadget_legacy_udc_name(void);
++
+ /**
+  * usb_gadget_unregister_driver - unregister a gadget driver
+  * @driver:the driver being unregistered
+-- 
+2.43.0
+

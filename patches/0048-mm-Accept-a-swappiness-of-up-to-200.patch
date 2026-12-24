@@ -1,0 +1,69 @@
+From f7bba7ddf339b2a6fefc21f3935c17156a057773 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:54 +0000
+Subject: [PATCH 48/53] mm: Accept a swappiness of up to 200
+
+As in Linux 5.8. The systems made for the 4.14 kernel of these phones write
+190, because their swap is compressed memory; it was rejected and they stayed
+with the default.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ kernel/sysctl.c | 3 ++-
+ mm/memcontrol.c | 2 +-
+ mm/vmscan.c     | 4 +++-
+ 3 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/sysctl.c b/kernel/sysctl.c
+index 0c0749750..7bfa424cf 100644
+--- a/kernel/sysctl.c
++++ b/kernel/sysctl.c
+@@ -138,6 +138,7 @@ static unsigned long zero_ul;
+ static unsigned long one_ul = 1;
+ static unsigned long long_max = LONG_MAX;
+ static int one_hundred = 100;
++static int two_hundred = 200;
+ static int one_thousand = 1000;
+ #ifdef CONFIG_PRINTK
+ static int ten_thousand = 10000;
+@@ -1526,7 +1527,7 @@ static struct ctl_table vm_table[] = {
+ 		.mode		= 0644,
+ 		.proc_handler	= proc_dointvec_minmax,
+ 		.extra1		= &zero,
+-		.extra2		= &one_hundred,
++		.extra2		= &two_hundred,
+ 	},
+ #ifdef CONFIG_HUGETLB_PAGE
+ 	{
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 1c6598fc2..567479f09 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -3558,7 +3558,7 @@ static int mem_cgroup_swappiness_write(struct cgroup_subsys_state *css,
+ {
+ 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+ 
+-	if (val > 100)
++	if (val > 200)
+ 		return -EINVAL;
+ 
+ 	if (css->parent)
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 9e0629a1e..4b1fcc1ce 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2382,7 +2382,9 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
+ 	scan_balance = SCAN_FRACT;
+ 
+ 	/*
+-	 * With swappiness at 100, anonymous and file have the same priority.
++	 * With swappiness at 100, anonymous and file have the same priority;
++	 * above it (up to 200) anonymous pages go first, which is what one
++	 * wants when swap is compressed memory and not a slow disk.
+ 	 * This scanning priority is essentially the inverse of IO cost.
+ 	 */
+ 	anon_prio = swappiness;
+-- 
+2.43.0
+

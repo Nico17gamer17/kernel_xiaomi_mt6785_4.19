@@ -1,0 +1,372 @@
+From 31649390d622f734c7dfd310b9609b70a292e03e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:56 +0000
+Subject: [PATCH 52/53] irtx: Add a driver with the /dev/irtx interface
+
+The infrared service of these phones only knows the character device of the
+4.14 kernel. This one had just the lirc driver, which was not even enabled, so
+infrared did not work on any ROM. The waveform goes out through the memory mode
+of the PWM, as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config   |   1 +
+ drivers/misc/mediatek/Makefile             |   1 +
+ drivers/misc/mediatek/irtx/Kconfig         |   8 +
+ drivers/misc/mediatek/irtx/Makefile        |   1 +
+ drivers/misc/mediatek/irtx/mtk_irtx_cdev.c | 292 +++++++++++++++++++++
+ 5 files changed, 303 insertions(+)
+ create mode 100644 drivers/misc/mediatek/irtx/mtk_irtx_cdev.c
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index eb04a3905..571d39141 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -109,6 +109,7 @@ CONFIG_UCLAMP_TASK_GROUP=y
+ CONFIG_UCLAMP_SCHEDTUNE=y
+ CONFIG_ZRAM_AUTOSWAP=y
+ CONFIG_TCPC_DUAL_ROLE_COMPAT=y
++CONFIG_MTK_IRTX_CDEV=y
+ CONFIG_MTK_PERFORMANCE_MODULE=y
+ CONFIG_PROC_UID=y
+ CONFIG_PSI=y
+diff --git a/drivers/misc/mediatek/Makefile b/drivers/misc/mediatek/Makefile
+index 9dd302108..c65dfa8d6 100644
+--- a/drivers/misc/mediatek/Makefile
++++ b/drivers/misc/mediatek/Makefile
+@@ -40,6 +40,7 @@ obj-$(CONFIG_MTK_BASE_POWER) += base/
+ obj-$(CONFIG_MTK_SERIAL)	+= uart/
+ obj-$(CONFIG_MTK_PWM)	    += pwm/
+ obj-$(CONFIG_MTK_IRTX_PWM_SUPPORT) += irtx/
++obj-$(CONFIG_MTK_IRTX_CDEV) += irtx/
+ obj-$(CONFIG_MTK_AUDIODSP_SUPPORT) += adsp/
+ obj-$(CONFIG_MTK_AUDIO_IPI) += audio_ipi/
+ obj-$(CONFIG_MTK_TINYSYS_SCP_SUPPORT) += scp/
+diff --git a/drivers/misc/mediatek/irtx/Kconfig b/drivers/misc/mediatek/irtx/Kconfig
+index adb22c87d..c49698390 100644
+--- a/drivers/misc/mediatek/irtx/Kconfig
++++ b/drivers/misc/mediatek/irtx/Kconfig
+@@ -6,3 +6,11 @@ config MTK_IRTX_PWM_SUPPORT
+ 	  IRTX is used as remove controller to control machine, like TV.
+ 	  If you want to use MediaTek(R) internal IRTX driver, say
+ 	  Y or M here. If unsure, say N.
++
++config MTK_IRTX_CDEV
++	bool "MediaTek consumer IR transmitter, /dev/irtx interface"
++	depends on MTK_PWM && !MTK_IRTX_PWM_SUPPORT
++	help
++	  Infrared transmitter with the character device that the consumerir
++	  service of the phones first sold with the 4.14 kernel uses. The other
++	  driver offers a lirc device instead, which that service cannot use.
+diff --git a/drivers/misc/mediatek/irtx/Makefile b/drivers/misc/mediatek/irtx/Makefile
+index cf6878b9c..49a011abe 100644
+--- a/drivers/misc/mediatek/irtx/Makefile
++++ b/drivers/misc/mediatek/irtx/Makefile
+@@ -12,4 +12,5 @@
+ #
+ 
+ obj-$(CONFIG_MTK_IRTX_PWM_SUPPORT) := mtk_irtx_pwm.o
++obj-$(CONFIG_MTK_IRTX_CDEV) += mtk_irtx_cdev.o
+ 
+diff --git a/drivers/misc/mediatek/irtx/mtk_irtx_cdev.c b/drivers/misc/mediatek/irtx/mtk_irtx_cdev.c
+new file mode 100644
+index 000000000..281951269
+--- /dev/null
++++ b/drivers/misc/mediatek/irtx/mtk_irtx_cdev.c
+@@ -0,0 +1,292 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /dev/irtx: infrared transmitter on a PWM channel
++ *
++ * Copyright (C) 2019 MediaTek Inc.
++ *
++ * mtk_irtx_pwm.c of this tree is a remote control (lirc) driver, but the
++ * consumerir service of these phones, the same in the systems made for the
++ * 4.14 and for the 4.19 kernel, only knows the character device that the 4.14
++ * kernel had. This is that interface, over the same PWM code:
++ *
++ *   ioctl	carrier frequency (Hz) and duty cycle (high << 16 | whole)
++ *   write	the wave, 32 bits per word and one bit per "high" part of the
++ *		carrier, followed by one word with its length in us
++ *
++ * The two pinctrl states come from the device tree overlay of the board.
++ */
++#define pr_fmt(fmt) "irtx: " fmt
++
++#include <linux/compat.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/fs.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/uaccess.h>
++
++#include <mt-plat/mtk_pwm.h>
++#include <mach/mtk_pwm_hal.h>
++
++#define IRTX_IOC_SET_CARRIER_FREQ	_IOW('R', 0, unsigned int)
++#define IRTX_IOC_GET_SOLUTTION_TYPE	_IOR('R', 1, unsigned int)
++#define IRTX_IOC_SET_DUTY_CYCLE		_IOW('R', 2, unsigned int)
++#define IRTX_IOC_SET_IRTX_LED_EN	_IOW('R', 10, unsigned int)
++
++#define IRTX_PWM_CLOCK		26000000
++#define IRTX_TYPE_PWM		1
++#define IRTX_MAX_BYTES		SZ_256K
++#define IRTX_MAX_US		(2 * USEC_PER_SEC)
++
++struct irtx {
++	struct miscdevice misc;
++	struct device *dev;
++	struct mutex lock;
++	struct pinctrl *pinctrl;
++	struct pinctrl_state *idle;
++	struct pinctrl_state *send;
++	u32 pwm_ch;
++	u32 invert;
++	/* of the wave to send */
++	unsigned int carrier;
++	unsigned int cycle;
++	unsigned int high;
++	unsigned long opened;
++};
++
++static int irtx_open(struct inode *inode, struct file *file)
++{
++	/* misc_open() has left the miscdevice here */
++	struct irtx *ir = container_of(file->private_data, struct irtx, misc);
++
++	if (test_and_set_bit(0, &ir->opened))
++		return -EBUSY;
++
++	file->private_data = ir;
++
++	return nonseekable_open(inode, file);
++}
++
++static int irtx_release(struct inode *inode, struct file *file)
++{
++	struct irtx *ir = file->private_data;
++
++	clear_bit(0, &ir->opened);
++
++	return 0;
++}
++
++static ssize_t irtx_write(struct file *file, const char __user *buf,
++			  size_t count, loff_t *ppos)
++{
++	struct pwm_spec_config conf = {
++		.mode = PWM_MODE_MEMORY,
++		.clk_div = CLK_DIV1,
++		.clk_src = PWM_CLK_NEW_MODE_BLOCK,
++		.pmic_pad = 0,
++		.PWM_MODE_MEMORY_REGS.IDLE_VALUE = IDLE_FALSE,
++		.PWM_MODE_MEMORY_REGS.GUARD_VALUE = GUARD_FALSE,
++		.PWM_MODE_MEMORY_REGS.STOP_BITPOS_VALUE = 31,
++		.PWM_MODE_MEMORY_REGS.GDURATION = 0,
++		.PWM_MODE_MEMORY_REGS.WAVE_NUM = 1,
++	};
++	struct irtx *ir = file->private_data;
++	unsigned int words = count / sizeof(u32);
++	unsigned int period, i, us;
++	dma_addr_t phys;
++	ssize_t ret;
++	u32 *wave;
++
++	if (!count)
++		return 0;
++	if (count % sizeof(u32) || words < 2 || count > IRTX_MAX_BYTES)
++		return -EINVAL;
++
++	mutex_lock(&ir->lock);
++
++	period = DIV_ROUND_CLOSEST_ULL((u64)IRTX_PWM_CLOCK * ir->high,
++				       (u64)ir->carrier * ir->cycle);
++	if (!period || period > 0x10000) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++
++	wave = dma_alloc_coherent(ir->dev, count, &phys, GFP_KERNEL);
++	if (!wave) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++
++	if (copy_from_user(wave, buf, count)) {
++		ret = -EFAULT;
++		goto free;
++	}
++
++	us = wave[words - 1];
++	if (!us || us > IRTX_MAX_US)
++		us = min_t(u64, div_u64((u64)(words - 1) * 32 * period *
++					USEC_PER_SEC, IRTX_PWM_CLOCK),
++			   IRTX_MAX_US);
++
++	if (ir->invert)
++		for (i = 0; i < words; i++)
++			wave[i] = ~wave[i];
++
++	conf.pwm_no = ir->pwm_ch;
++	conf.PWM_MODE_MEMORY_REGS.HDURATION = period - 1;
++	conf.PWM_MODE_MEMORY_REGS.LDURATION = period - 1;
++	conf.PWM_MODE_MEMORY_REGS.BUF0_BASE_ADDR = phys;
++	/* the register takes the number of words of the wave minus one */
++	conf.PWM_MODE_MEMORY_REGS.BUF0_SIZE = words - 1 - 1;
++
++	pinctrl_select_state(ir->pinctrl, ir->send);
++	ret = pwm_set_spec_config(&conf);
++	if (ret < 0) {
++		dev_err(ir->dev, "PWM%u: %zd\n", ir->pwm_ch, ret);
++	} else {
++		usleep_range(us, us + 100);
++		ret = count;
++	}
++	mt_pwm_disable(conf.pwm_no, conf.pmic_pad);
++	pinctrl_select_state(ir->pinctrl, ir->idle);
++free:
++	dma_free_coherent(ir->dev, count, wave, phys);
++unlock:
++	mutex_unlock(&ir->lock);
++
++	return ret;
++}
++
++static long irtx_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct irtx *ir = file->private_data;
++	unsigned int __user *uarg = (unsigned int __user *)arg;
++	unsigned int val;
++	long ret = 0;
++
++	if (cmd == IRTX_IOC_GET_SOLUTTION_TYPE)
++		return put_user(IRTX_TYPE_PWM, uarg);
++
++	if (cmd != IRTX_IOC_SET_CARRIER_FREQ &&
++	    cmd != IRTX_IOC_SET_DUTY_CYCLE &&
++	    cmd != IRTX_IOC_SET_IRTX_LED_EN)
++		return -ENOTTY;
++
++	if (get_user(val, uarg))
++		return -EFAULT;
++
++	mutex_lock(&ir->lock);
++	switch (cmd) {
++	case IRTX_IOC_SET_CARRIER_FREQ:
++		if (val < 1000 || val > 1000000)
++			ret = -EINVAL;
++		else
++			ir->carrier = val;
++		break;
++	case IRTX_IOC_SET_DUTY_CYCLE:
++		if (!(val & 0xffff) || !(val >> 16) ||
++		    (val >> 16) > (val & 0xffff)) {
++			ret = -EINVAL;
++		} else {
++			ir->cycle = val & 0xffff;
++			ir->high = val >> 16;
++		}
++		break;
++	case IRTX_IOC_SET_IRTX_LED_EN:
++		pinctrl_select_state(ir->pinctrl,
++				     val & 0xf ? ir->send : ir->idle);
++		break;
++	}
++	mutex_unlock(&ir->lock);
++
++	return ret;
++}
++
++#ifdef CONFIG_COMPAT
++static long irtx_compat_ioctl(struct file *file, unsigned int cmd,
++			      unsigned long arg)
++{
++	return irtx_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
++}
++#endif
++
++static const struct file_operations irtx_fops = {
++	.owner = THIS_MODULE,
++	.open = irtx_open,
++	.release = irtx_release,
++	.write = irtx_write,
++	.unlocked_ioctl = irtx_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl = irtx_compat_ioctl,
++#endif
++	.llseek = no_llseek,
++};
++
++static int irtx_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct irtx *ir;
++	int ret;
++
++	ir = devm_kzalloc(dev, sizeof(*ir), GFP_KERNEL);
++	if (!ir)
++		return -ENOMEM;
++
++	ir->dev = dev;
++	mutex_init(&ir->lock);
++	ir->carrier = 38000;
++	ir->cycle = 3;
++	ir->high = 1;
++	of_property_read_u32(dev->of_node, "pwm_ch", &ir->pwm_ch);
++	of_property_read_u32(dev->of_node, "pwm_data_invert", &ir->invert);
++
++	ir->pinctrl = devm_pinctrl_get(dev);
++	if (IS_ERR(ir->pinctrl))
++		return PTR_ERR(ir->pinctrl);
++	ir->idle = pinctrl_lookup_state(ir->pinctrl, "irtx_gpio_led_default");
++	ir->send = pinctrl_lookup_state(ir->pinctrl, "irtx_gpio_led_set");
++	if (IS_ERR(ir->idle) || IS_ERR(ir->send)) {
++		dev_info(dev, "no pins in the device tree, no transmitter\n");
++		return -ENODEV;
++	}
++	pinctrl_select_state(ir->pinctrl, ir->idle);
++
++	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	ir->misc.minor = MISC_DYNAMIC_MINOR;
++	ir->misc.name = "irtx";
++	ir->misc.fops = &irtx_fops;
++	ir->misc.parent = dev;
++	ret = misc_register(&ir->misc);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "PWM%u%s\n", ir->pwm_ch, ir->invert ? ", inverted" : "");
++
++	return 0;
++}
++
++static const struct of_device_id irtx_of_ids[] = {
++	{ .compatible = "mediatek,irtx-pwm" },
++	{ }
++};
++
++static struct platform_driver irtx_driver = {
++	.probe = irtx_probe,
++	.driver = {
++		.name = "mt_irtx",
++		.of_match_table = irtx_of_ids,
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init irtx_init(void)
++{
++	return platform_driver_register(&irtx_driver);
++}
++late_initcall(irtx_init);
+-- 
+2.43.0
+

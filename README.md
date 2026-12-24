@@ -15,10 +15,12 @@ all of it.
 > `boot` partition before flashing, use it at your own risk, and keep an
 > eye on temperatures while charging. The zip also installs the device
 > tree of this kernel in `boot`, so it can start on ROMs that ship a 4.14
-> kernel (checked in an emulator with the `dtbo` of Lunaris-AOSP, not yet on
-> a phone). ROMs other than AxionOS may still miss things such as swap or
-> USB OTG storage. Restore the `boot` backup to go back: a 4.14 zip without
-> its own device tree is not enough.
+> kernel, and the kernel has what those ROMs expect (patches 0047-0053).
+> Lunaris-AOSP 3.14 and AxionOS 2.9 boot completely in an emulator, with
+> swap, USB, OTG storage and infrared, but the former has not been tried on
+> a phone yet, and the emulator has no modem, WiFi, camera, sensors, GPU or
+> TEE. Restore the `boot` backup to go back: a 4.14 zip without its own
+> device tree is not enough.
 
 > ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
 > The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is
@@ -319,6 +321,14 @@ The patches live in [`patches/`](patches) and are applied in order with
 | 0039 | `/sys/kernel/battery_monitor` |
 | 0040 | `charge_profile` |
 | 0041 | `/sys/kernel/display_color` (RGB, saturation, hue) |
+| 0042–0044 | Fixes: `log_store` without its header, UFS keyslot manager lifetime, `extcon-mtk-usb` probe retries |
+| 0045 | Fix: `userfaultfd` committed the memory charge after the page was visible |
+| 0046 | Fix: `uclamp` boosts lost after updating a running task |
+| 0047 | 4.14 ROMs: `schedtune` controller on top of `uclamp` (without it `init` aborts) |
+| 0048–0049 | 4.14 ROMs: `swappiness` up to 200, zram set up as swap when the system does not |
+| 0050–0051 | 4.14 ROMs: old names of the USB controllers (gadget and OTG storage), `dual_role_usb` class |
+| 0052 | Infrared: `/dev/irtx` |
+| 0053 | 4.14 ROMs: touch and launch boost nodes |
 
 ## Building
 

@@ -1,0 +1,390 @@
+From f0745d94521ac97d07133b9d7b53f2cd4b06746a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:55 +0000
+Subject: [PATCH 51/53] tcpc: Publish the Type-C port in the dual_role_usb
+ class too
+
+The USB services of the ROMs made for 4.14 look for the port in
+/sys/class/dual_role_usb. Without it they neither see the state of the port nor
+can change its role. The typec class stays as it is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config      |   1 +
+ drivers/misc/mediatek/typec/tcpc/Kconfig      |   9 +
+ drivers/misc/mediatek/typec/tcpc/Makefile     |   2 +
+ .../mediatek/typec/tcpc/dual_role_compat.c    | 319 ++++++++++++++++++
+ 4 files changed, 331 insertions(+)
+ create mode 100644 drivers/misc/mediatek/typec/tcpc/dual_role_compat.c
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index 3ac80d73f..eb04a3905 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -108,6 +108,7 @@ CONFIG_UCLAMP_TASK=y
+ CONFIG_UCLAMP_TASK_GROUP=y
+ CONFIG_UCLAMP_SCHEDTUNE=y
+ CONFIG_ZRAM_AUTOSWAP=y
++CONFIG_TCPC_DUAL_ROLE_COMPAT=y
+ CONFIG_MTK_PERFORMANCE_MODULE=y
+ CONFIG_PROC_UID=y
+ CONFIG_PSI=y
+diff --git a/drivers/misc/mediatek/typec/tcpc/Kconfig b/drivers/misc/mediatek/typec/tcpc/Kconfig
+index cbe8f7e47..65437bed6 100644
+--- a/drivers/misc/mediatek/typec/tcpc/Kconfig
++++ b/drivers/misc/mediatek/typec/tcpc/Kconfig
+@@ -110,3 +110,12 @@ config MTK_TYPEC_WATER_DETECT_BY_PCB
+ 	  need to be enabled.
+ 	  Say Yes to let PCB decides enabling water detection or not.
+ 	  If unsure, say N.
++
++config TCPC_DUAL_ROLE_COMPAT
++	bool "Publish the Type-C port in the old dual_role_usb class too"
++	depends on TCPC_CLASS && USB_POWER_DELIVERY
++	help
++	  Add /sys/class/dual_role_usb/dual-role-type_c_port0, where the 4.14
++	  kernel had the state of the port and the android.hardware.usb@1.x
++	  services look for it, next to the typec class. Without it the systems
++	  made for that kernel cannot see or change the role of the port.
+diff --git a/drivers/misc/mediatek/typec/tcpc/Makefile b/drivers/misc/mediatek/typec/tcpc/Makefile
+index b858ea6f6..413e60b69 100644
+--- a/drivers/misc/mediatek/typec/tcpc/Makefile
++++ b/drivers/misc/mediatek/typec/tcpc/Makefile
+@@ -6,6 +6,8 @@ obj-$(CONFIG_TCPC_RT1711H)		+= tcpc_rt1711h.o
+ obj-$(CONFIG_TCPC_CLASS)		+= tcpci_core.o tcpci_typec.o tcpci_timer.o \
+ 		tcpm.o tcpci.o pd_dbg_info.o tcpci_alert.o rt_pd_manager.o
+ 
++obj-$(CONFIG_TCPC_DUAL_ROLE_COMPAT)	+= dual_role_compat.o
++
+ obj-$(CONFIG_USB_POWER_DELIVERY)	+= tcpci_event.o \
+ 		pd_core.o pd_policy_engine.o pd_process_evt.o \
+ 		pd_dpm_core.o pd_dpm_uvdm.o pd_dpm_alt_mode_dp.o pd_dpm_pdo_select.o\
+diff --git a/drivers/misc/mediatek/typec/tcpc/dual_role_compat.c b/drivers/misc/mediatek/typec/tcpc/dual_role_compat.c
+new file mode 100644
+index 000000000..d44e64e2e
+--- /dev/null
++++ b/drivers/misc/mediatek/typec/tcpc/dual_role_compat.c
+@@ -0,0 +1,319 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * "dual_role_usb" class for the Type-C port
++ *
++ * The 4.14 kernel of these phones published the state of the port in
++ * /sys/class/dual_role_usb/dual-role-type_c_port0, and the USB service of the
++ * systems made for it (android.hardware.usb@1.x) knows no other place: without
++ * it the system believes that the port can only be a device and offers no role
++ * swap. This kernel uses the typec class, which newer systems read. Keep both:
++ * this file adds the old view, with the same names, values, place in the tree
++ * and events, and asks the port controller for the swaps exactly like
++ * rt_pd_manager.c does.
++ */
++#include <linux/device.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++
++#include "inc/tcpci.h"
++#include "inc/tcpci_typec.h"
++
++enum { MODE_UFP, MODE_DFP, MODE_NONE };
++
++struct dual_role {
++	struct device dev;
++	struct tcpc_device *tcpc;
++	struct notifier_block usb_nb;
++	struct notifier_block misc_nb;
++	struct work_struct changed;
++	int mode;
++	/* as in the text tables */
++	const char *power;
++	const char *data;
++	bool vconn;
++};
++
++static inline struct dual_role *to_dual_role(struct device *dev)
++{
++	return container_of(dev, struct dual_role, dev);
++}
++
++static ssize_t supported_modes_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "ufp dfp\n");
++}
++static DEVICE_ATTR_RO(supported_modes);
++
++static ssize_t mode_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	static const char * const text[] = { "ufp", "dfp", "none" };
++
++	return scnprintf(buf, PAGE_SIZE, "%s\n",
++			 text[READ_ONCE(to_dual_role(dev)->mode)]);
++}
++static DEVICE_ATTR_RO(mode);
++
++static ssize_t power_role_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%s\n",
++			 READ_ONCE(to_dual_role(dev)->power));
++}
++
++static ssize_t power_role_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct dual_role *dr = to_dual_role(dev);
++	uint8_t role;
++	int ret;
++
++	if (sysfs_streq(buf, "source"))
++		role = PD_ROLE_SOURCE;
++	else if (sysfs_streq(buf, "sink"))
++		role = PD_ROLE_SINK;
++	else
++		return -EINVAL;
++
++	if (sysfs_streq(buf, READ_ONCE(dr->power)))
++		return count;
++
++	ret = tcpm_dpm_pd_power_swap(dr->tcpc, role, NULL);
++	if (ret == TCPM_ERROR_NO_PD_CONNECTED)
++		ret = tcpm_typec_role_swap(dr->tcpc);
++	if (ret != TCPM_SUCCESS) {
++		dev_info(dev, "power role swap: %d\n", ret);
++		return -EPERM;
++	}
++
++	return count;
++}
++static DEVICE_ATTR_RW(power_role);
++
++static ssize_t data_role_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%s\n",
++			 READ_ONCE(to_dual_role(dev)->data));
++}
++
++static ssize_t data_role_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct dual_role *dr = to_dual_role(dev);
++	uint8_t role;
++	int ret;
++
++	if (sysfs_streq(buf, "host"))
++		role = PD_ROLE_DFP;
++	else if (sysfs_streq(buf, "device"))
++		role = PD_ROLE_UFP;
++	else
++		return -EINVAL;
++
++	if (sysfs_streq(buf, READ_ONCE(dr->data)))
++		return count;
++
++	ret = tcpm_dpm_pd_data_swap(dr->tcpc, role, NULL);
++	if (ret != TCPM_SUCCESS) {
++		dev_info(dev, "data role swap: %d\n", ret);
++		return -EPERM;
++	}
++
++	return count;
++}
++static DEVICE_ATTR_RW(data_role);
++
++static ssize_t powers_vconn_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%s\n",
++			 READ_ONCE(to_dual_role(dev)->vconn) ? "y" : "n");
++}
++static DEVICE_ATTR_RO(powers_vconn);
++
++static struct attribute *dual_role_attrs[] = {
++	&dev_attr_supported_modes.attr,
++	&dev_attr_mode.attr,
++	&dev_attr_power_role.attr,
++	&dev_attr_data_role.attr,
++	&dev_attr_powers_vconn.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(dual_role);
++
++static void dual_role_release(struct device *dev)
++{
++	kfree(to_dual_role(dev));
++}
++
++static struct class dual_role_class = {
++	.name = "dual_role_usb",
++	.owner = THIS_MODULE,
++	.dev_groups = dual_role_groups,
++	.dev_release = dual_role_release,
++};
++
++static void dual_role_changed(struct work_struct *work)
++{
++	struct dual_role *dr = container_of(work, struct dual_role, changed);
++
++	kobject_uevent(&dr->dev.kobj, KOBJ_CHANGE);
++}
++
++static void dual_role_set(struct dual_role *dr, int mode)
++{
++	WRITE_ONCE(dr->mode, mode);
++	WRITE_ONCE(dr->power, mode == MODE_NONE ? "none" :
++			      mode == MODE_DFP ? "source" : "sink");
++	WRITE_ONCE(dr->data, mode == MODE_NONE ? "none" :
++			     mode == MODE_DFP ? "host" : "device");
++	WRITE_ONCE(dr->vconn, mode == MODE_DFP);
++}
++
++static int dual_role_mode(uint8_t state)
++{
++	switch (state) {
++	case TYPEC_ATTACHED_SNK:
++	case TYPEC_ATTACHED_NORP_SRC:
++	case TYPEC_ATTACHED_CUSTOM_SRC:
++	case TYPEC_ATTACHED_DBGACC_SNK:
++		return MODE_UFP;
++	case TYPEC_ATTACHED_SRC:
++	case TYPEC_ATTACHED_DEBUG:
++		return MODE_DFP;
++	default:
++		return MODE_NONE;
++	}
++}
++
++static int dual_role_usb_notify(struct notifier_block *nb, unsigned long event,
++				void *data)
++{
++	struct dual_role *dr = container_of(nb, struct dual_role, usb_nb);
++	struct tcp_notify *noti = data;
++
++	switch (event) {
++	case TCP_NOTIFY_TYPEC_STATE:
++		dual_role_set(dr, dual_role_mode(noti->typec_state.new_state));
++		break;
++	case TCP_NOTIFY_PD_STATE:
++		/* whether a swap is possible depends on it */
++		break;
++	default:
++		return NOTIFY_OK;
++	}
++
++	schedule_work(&dr->changed);
++
++	return NOTIFY_OK;
++}
++
++static int dual_role_misc_notify(struct notifier_block *nb,
++				 unsigned long event, void *data)
++{
++	struct dual_role *dr = container_of(nb, struct dual_role, misc_nb);
++	struct tcp_notify *noti = data;
++	uint8_t role;
++
++	if (event != TCP_NOTIFY_PR_SWAP && event != TCP_NOTIFY_DR_SWAP &&
++	    event != TCP_NOTIFY_VCONN_SWAP)
++		return NOTIFY_OK;
++
++	role = noti->swap_state.new_role;
++
++	switch (event) {
++	case TCP_NOTIFY_PR_SWAP:
++		WRITE_ONCE(dr->power,
++			   role == PD_ROLE_SOURCE ? "source" : "sink");
++		break;
++	case TCP_NOTIFY_DR_SWAP:
++		/* with PD up, the old class gave the data role as the mode */
++		WRITE_ONCE(dr->mode, role == PD_ROLE_DFP ? MODE_DFP : MODE_UFP);
++		WRITE_ONCE(dr->data, role == PD_ROLE_DFP ? "host" : "device");
++		break;
++	case TCP_NOTIFY_VCONN_SWAP:
++		WRITE_ONCE(dr->vconn, !!role);
++		break;
++	}
++
++	schedule_work(&dr->changed);
++
++	return NOTIFY_OK;
++}
++
++static int dual_role_probe(struct platform_device *pdev)
++{
++	struct tcpc_device *tcpc = tcpc_dev_get_by_name("type_c_port0");
++	struct dual_role *dr;
++	int ret;
++
++	if (!tcpc)
++		return -EPROBE_DEFER;
++
++	dr = kzalloc(sizeof(*dr), GFP_KERNEL);
++	if (!dr)
++		return -ENOMEM;
++
++	dr->tcpc = tcpc;
++	INIT_WORK(&dr->changed, dual_role_changed);
++
++	/* a cable may be there since before this driver */
++	dual_role_set(dr, dual_role_mode(tcpm_inquire_typec_attach_state(tcpc)));
++
++	dr->dev.class = &dual_role_class;
++	dr->dev.parent = &tcpc->dev;
++	dev_set_name(&dr->dev, "dual-role-type_c_port0");
++	ret = device_register(&dr->dev);
++	if (ret) {
++		put_device(&dr->dev);
++		return ret;
++	}
++
++	/*
++	 * Straight into the chains: register_tcp_dev_notifier() also counts the
++	 * drivers that must be there before the port is started, and this one
++	 * is not among those the device tree has in mind.
++	 */
++	dr->usb_nb.notifier_call = dual_role_usb_notify;
++	dr->misc_nb.notifier_call = dual_role_misc_notify;
++	srcu_notifier_chain_register(&tcpc->evt_nh[TCP_NOTIFY_IDX_USB],
++				     &dr->usb_nb);
++	srcu_notifier_chain_register(&tcpc->evt_nh[TCP_NOTIFY_IDX_MISC],
++				     &dr->misc_nb);
++
++	return 0;
++}
++
++static struct platform_driver dual_role_driver = {
++	.probe = dual_role_probe,
++	.driver = {
++		.name = "dual-role-compat",
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init dual_role_init(void)
++{
++	struct platform_device *pdev;
++	int ret;
++
++	ret = class_register(&dual_role_class);
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&dual_role_driver);
++	if (ret) {
++		class_unregister(&dual_role_class);
++		return ret;
++	}
++
++	pdev = platform_device_register_simple("dual-role-compat", -1, NULL, 0);
++
++	return PTR_ERR_OR_ZERO(pdev);
++}
++late_initcall(dual_role_init);
+-- 
+2.43.0
+

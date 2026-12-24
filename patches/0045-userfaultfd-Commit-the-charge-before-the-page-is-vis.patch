@@ -1,0 +1,119 @@
+From c5fb68f9c7a3528803d163e0126b3e7fdc996428 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:53 +0000
+Subject: [PATCH 45/53] userfaultfd: Commit the charge before the page is
+ visible
+
+The version of mcopy_atomic_pte() that came with the minor faults maps the page
+and puts it on an LRU list first, and commits its memory charge afterwards.
+The list depends on the group of the page, so it went to the one of the root
+group and was taken from another, whose count became negative
+(mem_cgroup_update_lru_size: lru_size -1). And once the page table lock is
+dropped another thread can free the page, whose charge was then written on a
+page that no longer belonged to it. The garbage collector of Android does this
+all the time. Commit it with the lock held and before the LRU list, as Linux
+4.19 did.
+
+For shmem, do not cancel a charge that is already committed when the page
+cannot be mapped: freeing the page returns it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ include/linux/userfaultfd_k.h |  1 +
+ mm/shmem.c                    |  4 +++-
+ mm/userfaultfd.c              | 14 +++++++++++---
+ 3 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/include/linux/userfaultfd_k.h b/include/linux/userfaultfd_k.h
+index 6e5ad8107..425569d5f 100644
+--- a/include/linux/userfaultfd_k.h
++++ b/include/linux/userfaultfd_k.h
+@@ -55,6 +55,7 @@ enum mcopy_atomic_mode {
+ extern int mfill_atomic_install_pte(struct mm_struct *dst_mm, pmd_t *dst_pmd,
+ 				    struct vm_area_struct *dst_vma,
+ 				    unsigned long dst_addr, struct page *page,
++				    struct mem_cgroup *memcg,
+ 				    bool newly_allocated);
+ 
+ extern ssize_t mcopy_atomic(struct mm_struct *dst_mm, unsigned long dst_start,
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 2022a921e..131db4274 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -2419,7 +2419,7 @@ int shmem_mfill_atomic_pte(struct mm_struct *dst_mm,
+ 	mem_cgroup_commit_charge(page, memcg, false, false);
+ 
+ 	ret = mfill_atomic_install_pte(dst_mm, dst_pmd, dst_vma, dst_addr,
+-				       page, true);
++				       page, NULL, true);
+ 	if (ret)
+ 		goto out_delete_from_cache;
+ 
+@@ -2433,7 +2433,9 @@ int shmem_mfill_atomic_pte(struct mm_struct *dst_mm,
+ 	unlock_page(page);
+ 	return 0;
+ out_delete_from_cache:
++	/* the charge is committed: freeing the page returns it */
+ 	delete_from_page_cache(page);
++	goto out_release;
+ out_release_uncharge:
+ 	mem_cgroup_cancel_charge(page, memcg, false);
+ out_release:
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+index c15c41c50..80185882b 100644
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -25,10 +25,14 @@
+  *
+  * This function handles both MCOPY_ATOMIC_NORMAL and _CONTINUE for both shmem
+  * and anon, and for both shared and private VMAs.
++ *
++ * memcg is the group a new anonymous page was charged to, whose charge is
++ * committed here, or NULL if there is nothing left to commit.
+  */
+ int mfill_atomic_install_pte(struct mm_struct *dst_mm, pmd_t *dst_pmd,
+ 			     struct vm_area_struct *dst_vma,
+ 			     unsigned long dst_addr, struct page *page,
++			     struct mem_cgroup *memcg,
+ 			     bool newly_allocated)
+ {
+ 	int ret;
+@@ -75,6 +79,11 @@ int mfill_atomic_install_pte(struct mm_struct *dst_mm, pmd_t *dst_pmd,
+ 	 */
+ 	inc_mm_counter(dst_mm, mm_counter(page));
+ 
++	/*
++	 * Before the page goes to an LRU list, which depends on its group, and
++	 * before others can see it and free it.
++	 */
++	mem_cgroup_commit_charge(page, memcg, false, false);
+ 	if (newly_allocated)
+ 		lru_cache_add_active_or_unevictable(page, dst_vma);
+ 
+@@ -138,12 +147,11 @@ static int mcopy_atomic_pte(struct mm_struct *dst_mm,
+ 		goto out_release;
+ 
+ 	ret = mfill_atomic_install_pte(dst_mm, dst_pmd, dst_vma, dst_addr,
+-				       page, true);
++				       page, memcg, true);
+ 	if (ret) {
+ 		mem_cgroup_cancel_charge(page, memcg, false);
+ 		goto out_release;
+ 	}
+-	mem_cgroup_commit_charge(page, memcg, false, false);
+ out:
+ 	return ret;
+ out_release:
+@@ -206,7 +214,7 @@ static int mcontinue_atomic_pte(struct mm_struct *dst_mm,
+ 	}
+ 
+ 	ret = mfill_atomic_install_pte(dst_mm, dst_pmd, dst_vma, dst_addr,
+-				       page, false);
++				       page, NULL, false);
+ 	if (ret)
+ 		goto out_release;
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,38 @@
+From 9cd8a7e4ed36313c46b68bebcd1d22bbf3705c52 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:52 +0000
+Subject: [PATCH 43/53] scsi: ufs: Do not free the keyslot manager with the
+ first queue
+
+The keyslot manager belongs to the host and all the LUNs share it, but it was
+destroyed with the request queue of any of them. The scan removes the queue of
+each LUN that is not there, so the others were left with freed memory and the
+first encrypted access could crash.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/scsi/ufs/ufshcd-crypto.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/scsi/ufs/ufshcd-crypto.c b/drivers/scsi/ufs/ufshcd-crypto.c
+index dabd2a07b..ecb457b67 100644
+--- a/drivers/scsi/ufs/ufshcd-crypto.c
++++ b/drivers/scsi/ufs/ufshcd-crypto.c
+@@ -370,7 +370,12 @@ EXPORT_SYMBOL_GPL(ufshcd_crypto_setup_rq_keyslot_manager_spec);
+ void ufshcd_crypto_destroy_rq_keyslot_manager_spec(struct ufs_hba *hba,
+ 						   struct request_queue *q)
+ {
+-	keyslot_manager_destroy(hba->ksm);
++	/*
++	 * hba->ksm is shared by every LUN: removing one LUN (the scan does it
++	 * with each one that is not there) must not free it for the others.
++	 */
++	if (q)
++		q->ksm = NULL;
+ }
+ EXPORT_SYMBOL_GPL(ufshcd_crypto_destroy_rq_keyslot_manager_spec);
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,73 @@
+From 84534b384a5830f47f5a10e5bbe8a190101e8f5d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:53:53 +0000
+Subject: [PATCH 44/53] extcon: mtk-usb: Undo the device connection when the
+ probe fails
+
+The probe is retried until the role switch and the regulator are there. Each
+failed try left its connection in the global list although its memory goes
+away with it, and the next one was linked to a freed entry.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/misc/mediatek/extcon/extcon-mtk-usb.c | 23 +++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/misc/mediatek/extcon/extcon-mtk-usb.c b/drivers/misc/mediatek/extcon/extcon-mtk-usb.c
+index 5406deddd..817e84ad5 100644
+--- a/drivers/misc/mediatek/extcon/extcon-mtk-usb.c
++++ b/drivers/misc/mediatek/extcon/extcon-mtk-usb.c
+@@ -625,14 +625,16 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
+ 	extcon->role_sw = usb_role_switch_get(extcon->dev);
+ 	if (IS_ERR(extcon->role_sw)) {
+ 		dev_err(dev, "failed to get usb role\n");
+-		return PTR_ERR(extcon->role_sw);
++		ret = PTR_ERR(extcon->role_sw);
++		goto err_conn;
+ 	}
+ 
+ 	/* vbus */
+ 	extcon->vbus = devm_regulator_get(dev, "vbus");
+ 	if (IS_ERR(extcon->vbus)) {
+ 		dev_err(dev, "failed to get vbus\n");
+-		return PTR_ERR(extcon->vbus);
++		ret = PTR_ERR(extcon->vbus);
++		goto err_role;
+ 	}
+ 
+ #ifndef CONFIG_CHRDET_VBUS_DETECTION
+@@ -650,8 +652,10 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
+ 			"mediatek,bypss-typec-sink");
+ 
+ 	extcon->extcon_wq = create_singlethread_workqueue("extcon_usb");
+-	if (!extcon->extcon_wq)
+-		return -ENOMEM;
++	if (!extcon->extcon_wq) {
++		ret = -ENOMEM;
++		goto err_role;
++	}
+ 
+ 	extcon->support_u3 = !of_property_read_bool(dev->of_node, "not_support_u3");
+ 	if (!extcon->support_u3)
+@@ -697,6 +701,17 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, extcon);
+ 
+ 	return 0;
++
++	/*
++	 * extcon goes away with the failed probe: do not leave its connection
++	 * in the global list, a retried probe would add it to a freed entry.
++	 */
++err_role:
++	usb_role_switch_put(extcon->role_sw);
++err_conn:
++	device_connection_remove(&extcon->dev_conn);
++	kfree(extcon->dev_conn.endpoint[0]);
++	return ret;
+ }
+ 
+ static int mtk_usb_extcon_remove(struct platform_device *pdev)
+-- 
+2.43.0
+
