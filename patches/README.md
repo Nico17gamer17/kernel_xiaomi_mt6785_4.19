@@ -80,17 +80,24 @@ cosas que este no tenía. Con los parches 0047-0053 el kernel ofrece las
 dos cosas a la vez, así que hay un solo zip. AxionOS, hecha para 4.19,
 usa de todo esto el infrarrojo; lo demás no le estorba.
 
-**Comprobado solo en un emulador**, no en un teléfono. LunarisAOSP 3.14 y
-AxionOS 2.9 arrancan enteras (hasta el asistente de inicio, con SELinux
-estricto) y funcionan: swap, modos USB, pendrive por OTG, infrarrojo (hasta
-el PWM), refuerzo de CPU, batería y temperatura. El emulador **no** tiene módem,
-WiFi, Bluetooth, cámara, sensores, GPU ni el entorno seguro (huella,
-claves de cifrado): eso solo se sabe probándolo.
+LunarisAOSP 3.14 arranca y funciona en un teléfono de verdad. En un
+emulador, además, LunarisAOSP 3.14 y AxionOS 2.9 arrancan enteras (con
+SELinux estricto) y funcionan: swap, modos USB, pendrive por OTG,
+infrarrojo (hasta el PWM), refuerzo de CPU, batería y temperatura.
+
+En LunarisAOSP 3.14 se ven a veces fallos de imagen. El kernel no registra
+ningún corte de pantalla ni fallo de la GPU, y los controladores gráficos de
+la ROM son los mismos que en AxionOS; lo que cambia es un ajuste,
+`debug.sf.latch_unsignaled=1`, que enseña cada imagen sin esperar a que la
+GPU la termine. El módulo [`lunaris_fix`](../ksu-modules/lunaris_fix) lo
+desactiva; **falta confirmar que con eso desaparecen**. También apaga el
+servicio de huella si el lector no responde: la ROM lo llama unas 200 veces
+por segundo, sin parar.
 
 Los archivos que cifró el kernel 4.14 de Lunaris se leen con este, y al
 revés (probado en ext4 y f2fs), así que por esa parte no hace falta
-formatear para cambiar de uno a otro. El desbloqueo con el entorno seguro
-de verdad está sin probar: haz copia de tus datos.
+formatear para cambiar de uno a otro. Eso se probó en el emulador, sin el
+entorno seguro de verdad: haz copia de tus datos.
 
 Si no arranca, restaura en TWRP la copia de Boot de tu ROM: el zip solo
 cambia esa partición.

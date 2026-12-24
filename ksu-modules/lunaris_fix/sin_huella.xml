@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- En lugar de android.hardware.fingerprint.xml: sin declarar el lector,
+     Android no arranca su servicio. -->
+<permissions>
+</permissions>

@@ -11,16 +11,16 @@ KCAL-style display color, plus a KernelSU module with a WebUI to control
 all of it.
 
 > ⚠️ **Experimental.** This is the `claude/pox-full-experimental` branch.
-> It is tested on a single phone (AxionOS 2.9, Android 16). Back up your
+> It is tested on a single phone (AxionOS 2.9 and Lunaris-AOSP 3.14, both
+> Android 16). Back up your
 > `boot` partition before flashing, use it at your own risk, and keep an
 > eye on temperatures while charging. The zip also installs the device
 > tree of this kernel in `boot`, so it can start on ROMs that ship a 4.14
 > kernel, and the kernel has what those ROMs expect (patches 0047-0053).
-> Lunaris-AOSP 3.14 and AxionOS 2.9 boot completely in an emulator, with
-> swap, USB, OTG storage and infrared, but the former has not been tried on
-> a phone yet, and the emulator has no modem, WiFi, camera, sensors, GPU or
-> TEE. Restore the `boot` backup to go back: a 4.14 zip without its own
-> device tree is not enough.
+> Lunaris-AOSP 3.14 boots and works on the same phone; it can show screen
+> glitches now and then, see the
+> [Lunaris fix](ksu-modules/lunaris_fix) module. Restore the `boot` backup
+> to go back: a 4.14 zip without its own device tree is not enough.
 
 > ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
 > The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is
@@ -56,8 +56,13 @@ The Spanish version of the full documentation is in
    this exact version, see the note above), then install
    the [Begonia Tweaks](ksu-modules/begonia_tweaks) module (and
    [Display OC](ksu-modules/display_oc) if you want the refresh rate
-   overclock). To build the module zips, zip the *contents* of each
-   folder (`module.prop` at the root of the zip).
+   overclock). On Lunaris-AOSP 3.14, [Lunaris fix](ksu-modules/lunaris_fix)
+   changes two things of the ROM, not of the kernel: SurfaceFlinger waits
+   for the GPU to finish each frame (as on AxionOS), and if the fingerprint
+   reader does not answer, its service is turned off, because the ROM calls
+   it about 200 times per second without end. Whether the first one cures the
+   glitches is not confirmed yet. To build the module zips, zip the
+   *contents* of each folder (`module.prop` at the root of the zip).
 
 To go back, restore the `boot` backup.
 
