@@ -74,6 +74,7 @@ compila `Image.gz-dtb` + módulos.
 | **0053** | ROMs de 4.14: nodos de refuerzo al tocar y al abrir aplicaciones (`/proc/perfmgr/boost_ctrl`, `cpufreq/mtk`) |
 | **0054** | Android 16 y 17: `netbpfload` y `netd` ven la versión `5.10.249`; exigen 5.4 o 5.10 y, si no, el teléfono se reinicia (`bpfloader-failed`). El resto del sistema sigue viendo 4.19 |
 | **0055** | Vídeo: acepta el `vpud` de los vendor de 4.14 (ports de HyperOS), que usa mensajes de 72 bytes; sin esto repetía la orden sin parar y el teléfono se congelaba |
+| **0056** | Huella: cada orden a la TEE retenía el cerrojo de hotplug de todo el kernel; ahora usa uno propio. Avisa en el registro si la TEE no contesta en 10 s |
 
 ## ROMs hechas para el kernel 4.14 (parches 0047-0053)
 
@@ -104,7 +105,7 @@ entorno seguro de verdad: haz copia de tus datos.
 Si no arranca, restaura en TWRP la copia de Boot de tu ROM: el zip solo
 cambia esa partición.
 
-## HyperOS 4 (Android 17) y los parches 0054 y 0055
+## HyperOS 4 (Android 17) y los parches 0054-0056
 
 El cargador BPF de Android 16 no acepta un kernel anterior a 5.4, y el de
 Android 17 uno anterior a 5.10. LunarisAOSP cambia esa comprobación en la
@@ -127,9 +128,18 @@ repetían la orden sin pausa y cada rechazo escribía una línea (unas 4100 en l
 últimos tres segundos del registro). No hubo pánico: se reinició con la tecla.
 El parche 0055 reconoce ese demonio y traduce lo que cambia: tamaño, numeración
 de los mensajes, configuración del codificador y niveles HEVC. Las medidas se
-sacaron del `vpud` oficial de MIUI V12.5.3. **El parche 0055 compila, pero aún
-no se ha probado en un teléfono**, así que tampoco está confirmado que esa
-fuera la única causa. S263 y XVID, que este driver no tiene, irán por software.
+sacaron del `vpud` oficial de MIUI V12.5.3. S263 y XVID, que este driver no
+tiene, irán por software. Con él, ese teléfono llegó a la pantalla de bloqueo.
+
+Ahí se congeló otra vez. El registro se corta para Android a los 54 segundos,
+justo cuando el servicio de huella enciende el reloj del sensor, y el kernel
+sigue escribiendo mensajes de batería hasta los 107. En el volcado de una app
+parada hay un hilo (por su posición, el JIT) bloqueado en `membarrier()`,
+que necesita el cerrojo de hotplug (`cpu_hotplug_lock`). El driver de la TEE lo
+tomaba como escritor en cada orden de huella. El parche 0056 le da un cerrojo
+propio y deja el del kernel solo en lectura. El registro no muestra qué tarea
+cerraba el bloqueo, así que es la causa más probable, no una certeza. **El
+parche 0056 compila, pero aún no se ha probado en un teléfono.**
 
 Con el bootloader original de Xiaomi hace falta además que la imagen `boot`
 lleve dentro una copia del `dtbo` del teléfono (el instalador normal aún no la

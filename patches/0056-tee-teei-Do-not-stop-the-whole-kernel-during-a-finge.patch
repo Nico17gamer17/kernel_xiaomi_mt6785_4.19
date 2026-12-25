@@ -1,0 +1,221 @@
+From 6b87c25d9a426b39d70f91c2c5af50f3d8712d76 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 15:58:32 +0000
+Subject: [PATCH] tee: teei: Do not stop the whole kernel during a fingerprint
+ command
+
+Every command of the fingerprint HAL took cpu_hotplug_lock as a writer until
+the secure OS answered. Everything that reads that lock waits meanwhile, and
+in 4.19 that is a lot: membarrier(), which the JIT of every app calls, every
+cgroup move (cgroup_attach_lock() takes it since 4.19.y), static keys and
+new workqueues. A task that takes the read side twice, with a fingerprint
+command waiting in between, deadlocks for ever.
+
+HyperOS 4 (Android 17) froze after the lock screen on a phone with this
+kernel. Its log ends for user space at 54 s, just after the fingerprint HAL
+turned on the SPI clock and before it turned it off, while the kernel went on
+printing battery messages up to 107 s. The dump of an app that stopped at
+that time shows one thread (the JIT one, judging by its position) blocked in
+membarrier() in two samples 10 s apart. The task that closed the cycle is not
+in the log, so this is the most likely cause, not a proven one.
+
+Use the private rw-semaphore that the driver declared and never used to keep
+the order between commands, and take only the read side of cpu_hotplug_lock,
+enough to keep the CPUs in place.
+
+Also:
+- Report in the log a command that the secure OS does not answer in 10 s, the
+  first time with the blocked tasks.
+- Check the right pointer when the shared memory of a command cannot be
+  allocated; the error pointer was used with the locks held.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/tee/teei/400/tee/tee_client_api.c     |  4 +-
+ drivers/tee/teei/400/tz_driver/fdrv.c         |  2 +-
+ .../400/tz_driver/include/teei_client_main.h  |  4 ++
+ .../tee/teei/400/tz_driver/teei_client_main.c | 60 +++++++++++++++----
+ .../tee/teei/400/tz_driver/teei_smc_call.c    |  2 +-
+ drivers/tee/teei/400/tz_driver/tz_log.c       |  2 +-
+ 6 files changed, 59 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/tee/teei/400/tee/tee_client_api.c b/drivers/tee/teei/400/tee/tee_client_api.c
+index 4a060b824..1c8c079b9 100644
+--- a/drivers/tee/teei/400/tee/tee_client_api.c
++++ b/drivers/tee/teei/400/tee/tee_client_api.c
+@@ -655,7 +655,7 @@ TEEC_Result TEEC_RegisterSharedMemory(struct TEEC_Context *ctx,
+ 	tee_ctx = ctx->fd->private_data;
+ 	mutex_lock(&tee_ctx->mutex);
+ 	tee_shm = isee_shm_kalloc(tee_ctx, s, TEE_SHM_DMA_KERN_BUF | TEE_SHM_MAPPED);
+-	if (IS_ERR(shm)) {
++	if (IS_ERR(tee_shm)) {
+ 		IMSG_ERROR("%s:%d Failed to get tee_shm!\n", __func__, __LINE__);
+ 		mutex_unlock(&tee_ctx->mutex);
+ 		return TEEC_ERROR_GENERIC;
+@@ -724,7 +724,7 @@ TEEC_Result TEEC_AllocateSharedMemory(struct TEEC_Context *ctx,
+ 	mutex_lock(&tee_ctx->mutex);
+ 
+ 	tee_shm = isee_shm_kalloc(tee_ctx, s, TEE_SHM_DMA_KERN_BUF | TEE_SHM_MAPPED);
+-	if (IS_ERR(shm)) {
++	if (IS_ERR(tee_shm)) {
+ 		IMSG_ERROR("%s:%d Failed to get tee_shm!\n", __func__, __LINE__);
+ 		mutex_unlock(&tee_ctx->mutex);
+ 		return TEEC_ERROR_GENERIC;
+diff --git a/drivers/tee/teei/400/tz_driver/fdrv.c b/drivers/tee/teei/400/tz_driver/fdrv.c
+index d7be46aea..25e3caaa2 100644
+--- a/drivers/tee/teei/400/tz_driver/fdrv.c
++++ b/drivers/tee/teei/400/tz_driver/fdrv.c
+@@ -120,7 +120,7 @@ int fdrv_notify(struct teei_fdrv *fdrv)
+ 
+ 	teei_notify_switch_fn();
+ 
+-	wait_for_completion(wait_completion);
++	teei_wait_answer(wait_completion, "fdrv", fdrv->call_type);
+ 
+ 	teei_cpus_read_unlock();
+ 
+diff --git a/drivers/tee/teei/400/tz_driver/include/teei_client_main.h b/drivers/tee/teei/400/tz_driver/include/teei_client_main.h
+index de076ea41..640a8d09b 100644
+--- a/drivers/tee/teei/400/tz_driver/include/teei_client_main.h
++++ b/drivers/tee/teei/400/tz_driver/include/teei_client_main.h
+@@ -75,5 +75,9 @@ void teei_cpus_read_unlock(void);
+ void teei_cpus_write_lock(void);
+ void teei_cpus_write_unlock(void);
+ 
++struct completion;
++void teei_wait_answer(struct completion *comp, const char *who,
++			unsigned long long cmd);
++
+ int teei_set_switch_pri(unsigned long policy);
+ #endif /* __TEEI_CLIENT_MAIN_H__ */
+diff --git a/drivers/tee/teei/400/tz_driver/teei_client_main.c b/drivers/tee/teei/400/tz_driver/teei_client_main.c
+index 98850d3f4..968c30fa4 100644
+--- a/drivers/tee/teei/400/tz_driver/teei_client_main.c
++++ b/drivers/tee/teei/400/tz_driver/teei_client_main.c
+@@ -15,6 +15,8 @@
+ #include <linux/kthread.h>
+ #include <asm/cputype.h>
+ #include <linux/cpu.h>
++#include <linux/rwsem.h>
++#include <linux/sched/debug.h>
+ #include <linux/uaccess.h>
+ #include <linux/cdev.h>
+ #include <linux/delay.h>
+@@ -61,10 +63,7 @@
+ #define DECLARE_SEMA(name, init_value) \
+ 	struct semaphore name = __SEMAPHORE_INITIALIZER(name, init_value)
+ 
+-#define DECLARE_RW_SEMA(name) \
+-	struct rw_semaphore name = __RWSEM_INITIALIZER(name)
+-
+-DECLARE_RW_SEMA(teei_cpus_lock);
++static DECLARE_RWSEM(teei_cpus_lock);
+ DECLARE_SEMA(boot_sema, 0);
+ DECLARE_SEMA(pm_sema, 0);
+ 
+@@ -213,28 +212,69 @@ int teei_set_switch_pri(unsigned long policy)
+ 	return retVal;
+ }
+ 
++/*
++ * The commands for the secure OS need two things: the CPUs must not go away
++ * while a command runs, and a fingerprint command must run alone.
++ *
++ * Both came from cpu_hotplug_lock, with the fingerprint command as its writer.
++ * That stops much more than the secure OS: membarrier() (used by the JIT of
++ * every app), every cgroup move, static keys and workqueue creation wait for
++ * that lock until the command ends, and a task that takes the read side twice
++ * deadlocks with the waiting writer, for ever.
++ *
++ * Keep the order between commands in teei_cpus_lock, and only read
++ * cpu_hotplug_lock, which is enough to keep the CPUs in place.
++ */
+ void teei_cpus_read_lock(void)
+ {
+-	if (current != teei_cpu_write_owner)
++	if (current != READ_ONCE(teei_cpu_write_owner)) {
++		down_read(&teei_cpus_lock);
+ 		cpus_read_lock();
++	}
+ }
+ 
+ void teei_cpus_read_unlock(void)
+ {
+-	if (current != teei_cpu_write_owner)
++	if (current != READ_ONCE(teei_cpu_write_owner)) {
+ 		cpus_read_unlock();
++		up_read(&teei_cpus_lock);
++	}
+ }
+ 
+ void teei_cpus_write_lock(void)
+ {
+-	cpus_write_lock();
+-	teei_cpu_write_owner = current;
++	down_write(&teei_cpus_lock);
++	cpus_read_lock();
++	WRITE_ONCE(teei_cpu_write_owner, current);
+ }
+ 
+ void teei_cpus_write_unlock(void)
+ {
+-	teei_cpu_write_owner = NULL;
+-	cpus_write_unlock();
++	WRITE_ONCE(teei_cpu_write_owner, NULL);
++	cpus_read_unlock();
++	up_write(&teei_cpus_lock);
++}
++
++#define TEEI_ANSWER_TIMEOUT	(10 * HZ)
++
++/*
++ * Wait for the answer of the secure OS. It cannot be abandoned, because the
++ * secure OS holds the address of the completion, but leave a trace in the log:
++ * without it a secure OS that does not answer looks like a frozen system.
++ */
++void teei_wait_answer(struct completion *comp, const char *who,
++			unsigned long long cmd)
++{
++	static atomic_t dumped = ATOMIC_INIT(0);
++	unsigned int secs = 0;
++
++	while (!wait_for_completion_timeout(comp, TEEI_ANSWER_TIMEOUT)) {
++		secs += TEEI_ANSWER_TIMEOUT / HZ;
++		pr_err("[TEEI] no answer to %s cmd 0x%llx from %s/%d in %u s\n",
++			who, cmd, current->comm, current->pid, secs);
++		if (atomic_xchg(&dumped, 1) == 0)
++			show_state_filter(TASK_UNINTERRUPTIBLE);
++	}
+ }
+ 
+ struct tz_driver_state *get_tz_drv_state(void)
+diff --git a/drivers/tee/teei/400/tz_driver/teei_smc_call.c b/drivers/tee/teei/400/tz_driver/teei_smc_call.c
+index 7409ca995..533b3f1c5 100644
+--- a/drivers/tee/teei/400/tz_driver/teei_smc_call.c
++++ b/drivers/tee/teei/400/tz_driver/teei_smc_call.c
+@@ -62,7 +62,7 @@ int teei_forward_call(unsigned long long cmd, unsigned long long cmd_addr,
+ 
+ 	teei_notify_switch_fn();
+ 
+-	wait_for_completion(wait_completion);
++	teei_wait_answer(wait_completion, "capi", cmd);
+ 
+ 	kfree(wait_completion);
+ 
+diff --git a/drivers/tee/teei/400/tz_driver/tz_log.c b/drivers/tee/teei/400/tz_driver/tz_log.c
+index e5dcb91c0..7f8119b28 100644
+--- a/drivers/tee/teei/400/tz_driver/tz_log.c
++++ b/drivers/tee/teei/400/tz_driver/tz_log.c
+@@ -390,7 +390,7 @@ int teei_change_log_status(unsigned long new_status)
+ 
+ 	teei_notify_switch_fn();
+ 
+-	wait_for_completion(wait_completion);
++	teei_wait_answer(wait_completion, "log", new_status);
+ 	kfree(wait_completion);
+ 	teei_cpus_read_unlock();
+ 
+-- 
+2.43.0
+
