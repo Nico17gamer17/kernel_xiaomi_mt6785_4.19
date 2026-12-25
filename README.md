@@ -30,6 +30,10 @@ all of it.
 > kernel with it, and its log named the cause: the secure element (the chip
 > behind NFC payments) had no power. Patch 0057 fixes that; it has not been
 > tried on a phone yet.
+>
+> One UI 9 port v24 (Android 17): everything that ROM needs from its 4.14
+> kernel was compared with this one and only optional performance nodes are
+> missing, so it takes no new patch. It has not been tried on a phone yet.
 
 > ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
 > The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is

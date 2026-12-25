@@ -159,6 +159,30 @@ lleve dentro una copia del `dtbo` del teléfono (el instalador normal aún no la
 pone): ese bootloader rechaza un `dtbo` sin firmar de Xiaomi y le da al kernel
 el árbol de dispositivos de 4.14.
 
+## One UI 9 port v24 (Android 17)
+
+No lleva parche propio. Se comparó, sin arrancarla, lo que la ROM pide con lo
+que da su kernel (4.14.357-Ultima) y lo que da este:
+
+- Particiones: erofs con LZ4 y apex en ext4. Este kernel los lee.
+- BPF: su cargador prueba todos los programas de Samsung en cualquier versión
+  (solo se salta los de 6.1 en adelante) y sigue si uno falla. Las funciones que
+  usan están aquí, salvo dos o tres de kernels más nuevos que tampoco tiene pox.
+- `cgroups.json` monta `schedtune`, que aquí existe sobre uclamp.
+- iptables, controles de sonido y `dtbo`: nada que Ultima tenga y este no.
+- Vídeo: su `libvpud_vcodec.so` es el mismo archivo con el que se hizo el 0055.
+- `ioctl` de los binarios de vendor: solo faltan los de depuración (`mmprofile`)
+  y `/proc/svp_region` (vídeo protegido de los códecs OMX de 32 bits).
+- Nodos: faltan los de rendimiento de `fpsgo` y parte de `perfmgr`, igual que en
+  HyperOS.
+
+**Aún no se ha probado en un teléfono.** El instalador de esa ROM escribe además
+el preloader, `lk`, la TEE, el módem, `dtbo`, `vbmeta` y el recovery.
+
+Al empaquetar: el bootloader usa el árbol de dispositivos de la cabecera de
+`boot`, que sale del archivo `dtb` del zip y no del que va pegado a la imagen. Hay
+que cambiar los dos.
+
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
 POX reparte los helpers de estos nodos por sus propios drivers de
