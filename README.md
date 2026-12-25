@@ -23,8 +23,10 @@ all of it.
 > to go back: a 4.14 zip without its own device tree is not enough.
 >
 > HyperOS 4 (Android 17) ports: patch 0054 gets past the kernel version
-> check that rebooted the phone (`bpfloader-failed`). A full boot has not
-> been seen yet.
+> check that rebooted the phone (`bpfloader-failed`), and one phone has
+> booted a port with it, but froze: its video daemon speaks the protocol
+> of the 4.14 kernels. Patch 0055 adds that protocol; it has not been tried
+> on a phone yet.
 
 > ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
 > The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is
@@ -339,6 +341,7 @@ The patches live in [`patches/`](patches) and are applied in order with
 | 0052 | Infrared: `/dev/irtx` |
 | 0053 | 4.14 ROMs: touch and launch boost nodes |
 | 0054 | Android 16/17: report the BPF level (5.10) to `netbpfload` and `netd` only |
+| 0055 | Video: accept the `vpud` daemon of 4.14 vendors (HyperOS ports), which froze the phone |
 
 ## Building
 

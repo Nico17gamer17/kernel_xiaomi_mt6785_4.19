@@ -1,0 +1,709 @@
+From d2b35e7cfbd6ad2c76885fd494d333cb4b2db66c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 14:45:45 +0000
+Subject: [PATCH] media: mtk-vcu: Support the vpud daemon of the 4.14 vendors
+
+The vpud shipped with the Android 11 vendor of begonia (kernel 4.14), which
+HyperOS ports keep, talks to /dev/vcu with 72 byte messages. This driver only
+knows the 80 byte ones, so its GET_OBJECT (0xc050760a) and GET_LOG_OBJECT
+(0x4400760b) are refused. Two of its threads retry at once and forever, each
+refusal printing an error: the last three seconds of a HyperOS 4 boot hold
+some 4100 of those lines, and there is no video decoder.
+
+Recognise the daemon by its command numbers and convert what differs:
+
+- the size of the messages, which only grew at the end
+- the IPI numbers after H263, shifted by the removed S263 and XVID
+- the encoder configuration in shared memory, which is 36 bytes shorter and
+  moves everything that follows it
+- the numbering of the HEVC levels
+- the log buffer, that has no type field and can't be read back
+
+Offsets, IPI numbers and commands were compared with the vpud and
+libvpud_vcodec.so of MIUI V12.5.3. Daemons with the current ABI are handled
+as before. Rate limit the errors for unknown commands too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../platform/mtk-vcodec/venc/venc_common_if.c | 124 +++++++++++++-----
+ .../media/platform/mtk-vcodec/venc_ipi_msg.h  |  21 +++
+ .../media/platform/mtk-vcodec/venc_vcu_if.c   |  34 +++--
+ .../media/platform/mtk-vcodec/venc_vcu_if.h   |  11 ++
+ drivers/media/platform/mtk-vcu/mtk_vcu.c      | 124 ++++++++++++++++--
+ drivers/media/platform/mtk-vcu/mtk_vcu.h      |   6 +
+ include/uapi/linux/mtk_vcu_controls.h         |  20 +++
+ 7 files changed, 284 insertions(+), 56 deletions(-)
+
+diff --git a/drivers/media/platform/mtk-vcodec/venc/venc_common_if.c b/drivers/media/platform/mtk-vcodec/venc/venc_common_if.c
+index af8156ee5..3d27d3675 100644
+--- a/drivers/media/platform/mtk-vcodec/venc/venc_common_if.c
++++ b/drivers/media/platform/mtk-vcodec/venc/venc_common_if.c
+@@ -71,6 +71,45 @@ static unsigned int venc_h265_get_level(struct venc_inst *inst,
+ 	}
+ }
+ 
++/* The 4.14 daemons number only the HEVC levels that V4L2 has, in order */
++static unsigned int venc_h265_get_level_legacy(struct venc_inst *inst,
++	unsigned int level, unsigned int tier)
++{
++	unsigned int high = (tier == V4L2_MPEG_VIDEO_HEVC_TIER_MAIN) ? 0 : 1;
++
++	switch (level) {
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_1:
++		return 0 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_2:
++		return 2 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1:
++		return 4 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_3:
++		return 6 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1:
++		return 8 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_4:
++		return 10 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1:
++		return 12 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_5:
++		return 14 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1:
++		return 16 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2:
++		return 18 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_6:
++		return 20 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1:
++		return 22 + high;
++	case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2:
++		return 24 + high;
++	default:
++		mtk_vcodec_debug(inst, "unsupported level %d", level);
++		return 26;
++	}
++}
++
+ static unsigned int venc_mpeg4_get_profile(struct venc_inst *inst,
+ 	unsigned int profile)
+ {
+@@ -125,14 +164,14 @@ static int venc_encode_header(struct venc_inst *inst,
+ 
+ 	mtk_vcodec_debug_enter(inst);
+ 	if (bs_buf == NULL)
+-		inst->vsi->venc.venc_bs_va = 0;
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_bs_va = 0;
+ 	else
+-		inst->vsi->venc.venc_bs_va = (u64)(bs_buf->index + 1);
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_bs_va = (u64)(bs_buf->index + 1);
+ 
+-	inst->vsi->venc.venc_fb_va = 0;
++	venc_vsi_field(&inst->vcu_inst, venc)->venc_fb_va = 0;
+ 
+ 	mtk_vcodec_debug(inst, "vsi venc_bs_va %lld",
+-			 inst->vsi->venc.venc_bs_va);
++			 venc_vsi_field(&inst->vcu_inst, venc)->venc_bs_va);
+ 
+ 	ret = vcu_enc_encode(&inst->vcu_inst, VENC_BS_MODE_SEQ_HDR, NULL,
+ 						 bs_buf, bs_size);
+@@ -152,19 +191,19 @@ static int venc_encode_frame(struct venc_inst *inst,
+ 	mtk_vcodec_debug_enter(inst);
+ 
+ 	if (bs_buf == NULL)
+-		inst->vsi->venc.venc_bs_va = 0;
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_bs_va = 0;
+ 	else
+-		inst->vsi->venc.venc_bs_va = (u64)(bs_buf->index + 1);
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_bs_va = (u64)(bs_buf->index + 1);
+ 
+ 	if (frm_buf == NULL)
+-		inst->vsi->venc.venc_fb_va = 0;
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_fb_va = 0;
+ 	else {
+-		inst->vsi->venc.venc_fb_va = (u64)(frm_buf->index + 1);
+-		inst->vsi->venc.timestamp = frm_buf->timestamp;
+-		inst->vsi->venc.roimap = frm_buf->roimap;
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_fb_va = (u64)(frm_buf->index + 1);
++		venc_vsi_field(&inst->vcu_inst, venc)->timestamp = frm_buf->timestamp;
++		venc_vsi_field(&inst->vcu_inst, venc)->roimap = frm_buf->roimap;
+ 
+-		mtk_vcodec_debug(inst, "ROI: 0x%X", inst->vsi->venc.roimap);
+-		mtk_vcodec_debug(inst, "QP: 0x%X", inst->vsi->venc.qpmap);
++		mtk_vcodec_debug(inst, "ROI: 0x%X", venc_vsi_field(&inst->vcu_inst, venc)->roimap);
++		mtk_vcodec_debug(inst, "QP: 0x%X", venc_vsi_field(&inst->vcu_inst, venc)->qpmap);
+ 	}
+ 	ret = vcu_enc_encode(&inst->vcu_inst, VENC_BS_MODE_FRAME, frm_buf,
+ 						 bs_buf, bs_size);
+@@ -174,10 +213,10 @@ static int venc_encode_frame(struct venc_inst *inst,
+ 	++inst->frm_cnt;
+ 	mtk_vcodec_debug(inst,
+ 		 "Format: frame_va %lld (%c%c%c%c) bs_va:%lld (%c%c%c%c)",
+-		  inst->vsi->venc.venc_fb_va,
++		  venc_vsi_field(&inst->vcu_inst, venc)->venc_fb_va,
+ 		  fm_fourcc & 0xFF, (fm_fourcc >> 8) & 0xFF,
+ 		  (fm_fourcc >> 16) & 0xFF, (fm_fourcc >> 24) & 0xFF,
+-		  inst->vsi->venc.venc_bs_va,
++		  venc_vsi_field(&inst->vcu_inst, venc)->venc_bs_va,
+ 		  bs_fourcc & 0xFF, (bs_fourcc >> 8) & 0xFF,
+ 		  (bs_fourcc >> 16) & 0xFF, (bs_fourcc >> 24) & 0xFF);
+ 
+@@ -196,13 +235,13 @@ static int venc_encode_frame_final(struct venc_inst *inst,
+ 		return -EINVAL;
+ 
+ 	if (bs_buf == NULL)
+-		inst->vsi->venc.venc_bs_va = 0;
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_bs_va = 0;
+ 	else
+-		inst->vsi->venc.venc_bs_va = (u64)(bs_buf->index + 1);
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_bs_va = (u64)(bs_buf->index + 1);
+ 	if (frm_buf == NULL)
+-		inst->vsi->venc.venc_fb_va = 0;
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_fb_va = 0;
+ 	else
+-		inst->vsi->venc.venc_fb_va = (u64)(frm_buf->index + 1);
++		venc_vsi_field(&inst->vcu_inst, venc)->venc_fb_va = (u64)(frm_buf->index + 1);
+ 
+ 	ret = vcu_enc_encode(&inst->vcu_inst, VENC_BS_MODE_FRAME_FINAL, frm_buf,
+ 						 bs_buf, bs_size);
+@@ -407,6 +446,28 @@ static void venc_get_resolution_change(struct venc_inst *inst,
+ }
+ 
+ 
++/* The part of the configuration that follows svp_mode depends on the daemon */
++static void venc_set_config_tail(struct venc_inst *inst,
++				 struct venc_enc_param *enc_prm)
++{
++	struct venc_vcu_config *config = &inst->vsi->config;
++
++	if (inst->vcu_inst.legacy_abi) {
++		*venc_legacy_tsvc(&inst->vcu_inst) = enc_prm->tsvc;
++		return;
++	}
++
++	config->tsvc = enc_prm->tsvc;
++	config->max_qp = enc_prm->max_qp;
++	config->min_qp = enc_prm->min_qp;
++	config->i_p_qp_delta = enc_prm->i_p_qp_delta;
++	config->qp_control_mode = enc_prm->qp_control_mode;
++	if (enc_prm->qp_control_mode)
++		config->frame_level_qp = enc_prm->frame_level_qp;
++	config->dummynal = enc_prm->dummynal;
++	config->maxrefpnum = enc_prm->maxrefpnum;
++}
++
+ static int venc_get_param(unsigned long handle,
+ 						  enum venc_get_param_type type,
+ 						  void *out)
+@@ -428,7 +489,7 @@ static int venc_get_param(unsigned long handle,
+ 	case VENC_GET_PARAM_FREE_BUFFERS:
+ 		if (inst->vsi == NULL)
+ 			return -EINVAL;
+-		venc_get_free_buffers(inst, &inst->vsi->list_free, out);
++		venc_get_free_buffers(inst, venc_vsi_field(&inst->vcu_inst, list_free), out);
+ 		break;
+ 	case VENC_GET_PARAM_ROI_RC_QP: {
+ 		if (inst->vsi == NULL || out == NULL)
+@@ -445,7 +506,9 @@ static int venc_get_param(unsigned long handle,
+ 	case VENC_GET_PARAM_REFBUF_FRAME_NUM: {
+ 		if (inst->vsi == NULL || out == NULL)
+ 			return -EINVAL;
+-		*(int *)out = inst->vsi->config.maxrefbufFrameNum;
++		/* the 4.14 daemons don't report it */
++		*(int *)out = inst->vcu_inst.legacy_abi ? 0 :
++			inst->vsi->config.maxrefbufFrameNum;
+ 		break;
+ 	}
+ 	case VENC_GET_PARAM_LOG:
+@@ -503,23 +566,13 @@ static int venc_set_param(unsigned long handle,
+ 		inst->vsi->config.p_qp = enc_prm->p_qp;
+ 		inst->vsi->config.b_qp = enc_prm->b_qp;
+ 		inst->vsi->config.svp_mode = enc_prm->svp_mode;
+-		inst->vsi->config.tsvc = enc_prm->tsvc;
+-		inst->vsi->config.max_qp = enc_prm->max_qp;
+-		inst->vsi->config.min_qp = enc_prm->min_qp;
+-		inst->vsi->config.i_p_qp_delta = enc_prm->i_p_qp_delta;
+-		inst->vsi->config.qp_control_mode = enc_prm->qp_control_mode;
+-		if (enc_prm->qp_control_mode) {
+-			inst->vsi->config.frame_level_qp =
+-				enc_prm->frame_level_qp;
+-		}
+-		inst->vsi->config.dummynal = enc_prm->dummynal;
++		venc_set_config_tail(inst, enc_prm);
+ 
+ 		if (enc_prm->color_desc) {
+ 			memcpy(&inst->vsi->config.color_desc,
+ 				enc_prm->color_desc,
+ 				sizeof(struct mtk_color_desc));
+ 		}
+-		inst->vsi->config.maxrefpnum = enc_prm->maxrefpnum;
+ 
+ 		if (inst->vcu_inst.id == IPI_VENC_H264 ||
+ 			inst->vcu_inst.id == IPI_VENC_HYBRID_H264) {
+@@ -530,6 +583,9 @@ static int venc_set_param(unsigned long handle,
+ 			inst->vsi->config.profile =
+ 				venc_h265_get_profile(inst, enc_prm->profile);
+ 			inst->vsi->config.level =
++				inst->vcu_inst.legacy_abi ?
++				venc_h265_get_level_legacy(inst,
++					enc_prm->level, enc_prm->tier) :
+ 				venc_h265_get_level(inst, enc_prm->level,
+ 					enc_prm->tier);
+ 		} else if (inst->vcu_inst.id == IPI_VENC_MPEG4) {
+@@ -545,11 +601,11 @@ static int venc_set_param(unsigned long handle,
+ 
+ 		for (i = 0; i < MTK_VCODEC_MAX_PLANES; i++) {
+ 			enc_prm->sizeimage[i] =
+-				inst->vsi->sizeimage[i];
++				(*venc_vsi_field(&inst->vcu_inst, sizeimage))[i];
+ 			mtk_vcodec_debug(inst, "sizeimage[%d] size=0x%x", i,
+ 							 enc_prm->sizeimage[i]);
+ 		}
+-		inst->ctx->async_mode = !(inst->vsi->sync_mode);
++		inst->ctx->async_mode = !(*venc_vsi_field(&inst->vcu_inst, sync_mode));
+ 
+ 		break;
+ 	case VENC_SET_PARAM_PREPEND_HEADER:
+@@ -570,7 +626,7 @@ static int venc_set_param(unsigned long handle,
+ 		break;
+ 	default:
+ 		ret = vcu_enc_set_param(&inst->vcu_inst, type, enc_prm);
+-		inst->ctx->async_mode = !(inst->vsi->sync_mode);
++		inst->ctx->async_mode = !(*venc_vsi_field(&inst->vcu_inst, sync_mode));
+ 		break;
+ 	}
+ 
+diff --git a/drivers/media/platform/mtk-vcodec/venc_ipi_msg.h b/drivers/media/platform/mtk-vcodec/venc_ipi_msg.h
+index c0a40f2b5..aba42595b 100644
+--- a/drivers/media/platform/mtk-vcodec/venc_ipi_msg.h
++++ b/drivers/media/platform/mtk-vcodec/venc_ipi_msg.h
+@@ -502,4 +502,25 @@ struct venc_vsi {
+ 	__s16 meta_fd;
+ };
+ 
++/*
++ * struct venc_vsi_legacy - struct venc_vsi of the 4.14 daemons
++ *
++ * Their configuration ends at tsvc, which comes right after svp_mode, so
++ * whatever follows it lives at another offset.
++ */
++#define VENC_CONFIG_COMMON_SIZE	\
++	(offsetof(struct venc_vcu_config, svp_mode) + sizeof(__u32))
++
++struct venc_vsi_legacy {
++	__u8   config[VENC_CONFIG_COMMON_SIZE];
++	__u32  tsvc;
++	__u32  sizeimage[VIDEO_MAX_PLANES];
++	struct ring_input_list list_free;
++	struct venc_info       venc;
++	__u32 sync_mode;
++	__u32 meta_size;
++	__u64 meta_addr;
++	__s16 meta_fd;
++};
++
+ #endif /* _VENC_IPI_MSG_H_ */
+diff --git a/drivers/media/platform/mtk-vcodec/venc_vcu_if.c b/drivers/media/platform/mtk-vcodec/venc_vcu_if.c
+index 553131062..c2ffb98c9 100644
+--- a/drivers/media/platform/mtk-vcodec/venc_vcu_if.c
++++ b/drivers/media/platform/mtk-vcodec/venc_vcu_if.c
+@@ -22,6 +22,7 @@ static void handle_enc_init_msg(struct venc_vcu_inst *vcu, void *data)
+ 	if (vcu == NULL)
+ 		return;
+ 	vcu->inst_addr = msg->vcu_inst_addr;
++	vcu->legacy_abi = vcu_is_legacy(vcu->dev);
+ 	vcu->vsi = vcu_mapping_dm_addr(vcu->dev, msg->vcu_inst_addr);
+ }
+ 
+@@ -97,6 +98,16 @@ int vcu_enc_ipi_handler(void *data, unsigned int len, void *priv)
+ 	BUILD_BUG_ON(sizeof(struct venc_vcu_ipi_msg_enc) > SHARE_BUF_SIZE);
+ 	BUILD_BUG_ON(sizeof(struct venc_vcu_ipi_msg_deinit) > SHARE_BUF_SIZE);
+ 	BUILD_BUG_ON(sizeof(struct venc_vcu_ipi_msg_waitisr) > SHARE_BUF_SIZE);
++	/* measured in the vpud of MIUI V12.5.3 (Android 11, kernel 4.14) */
++	BUILD_BUG_ON(offsetof(struct venc_vsi_legacy, tsvc) != 180);
++	BUILD_BUG_ON(offsetof(struct venc_vsi_legacy, sizeimage) != 184);
++	BUILD_BUG_ON(offsetof(struct venc_vsi_legacy, list_free) != 216);
++	BUILD_BUG_ON(offsetof(struct venc_vsi_legacy, venc) != 1768);
++	BUILD_BUG_ON(offsetof(struct venc_vsi_legacy, sync_mode) != 1952);
++	BUILD_BUG_ON(offsetof(struct venc_vsi_legacy, meta_addr) != 1960);
++	BUILD_BUG_ON(sizeof(struct venc_vsi_legacy) != 1976);
++	BUILD_BUG_ON(offsetof(struct venc_ap_ipi_msg_enc, meta_size) >
++		SHARE_BUF_SIZE_LEGACY);
+ 
+ 	vcu_get_file_lock();
+ 	vcu_get_task(&task, &f, 0);
+@@ -398,6 +409,10 @@ int vcu_enc_set_param(struct venc_vcu_inst *vcu,
+ 	struct venc_ap_ipi_msg_set_param out;
+ 
+ 	mtk_vcodec_debug(vcu, "id %d ->", id);
++	/* parameters the 4.14 daemons don't know would only be an error there */
++	if (vcu->legacy_abi && id > VENC_SET_PARAM_NONREFPFREQ)
++		return 0;
++
+ 	if (sizeof(out) > SHARE_BUF_SIZE) {
+ 		mtk_vcodec_err(vcu, "venc_ap_ipi_msg_set_param cannot be large than %d",
+ 					   SHARE_BUF_SIZE);
+@@ -543,7 +558,6 @@ int vcu_enc_encode(struct venc_vcu_inst *vcu, unsigned int bs_mode,
+ {
+ 
+ 	struct venc_ap_ipi_msg_enc out;
+-	struct venc_vsi *vsi = (struct venc_vsi *)vcu->vsi;
+ 	unsigned int i, ret;
+ 
+ 	mtk_vcodec_debug(vcu, "bs_mode %d ->", bs_mode);
+@@ -571,14 +585,14 @@ int vcu_enc_encode(struct venc_vcu_inst *vcu, unsigned int bs_mode,
+ 				frm_buf->fb_addr[i].data_offset;
+ 		}
+ 		if (frm_buf->has_meta) {
+-			vsi->meta_fd =
++			*venc_vsi_field(vcu, meta_fd) =
+ 				get_mapped_fd(frm_buf->meta_dma);
+-			vsi->meta_size = sizeof(struct mtk_hdr_dynamic_info);
+-			vsi->meta_addr = frm_buf->meta_addr;
++			*venc_vsi_field(vcu, meta_size) = sizeof(struct mtk_hdr_dynamic_info);
++			*venc_vsi_field(vcu, meta_addr) = frm_buf->meta_addr;
+ 		} else {
+-			vsi->meta_fd = 0;
+-			vsi->meta_size = 0;
+-			vsi->meta_addr = 0;
++			*venc_vsi_field(vcu, meta_fd) = 0;
++			*venc_vsi_field(vcu, meta_size) = 0;
++			*venc_vsi_field(vcu, meta_addr) = 0;
+ 		}
+ 
+ 		if (frm_buf->qpmap != 0) {
+@@ -588,8 +602,8 @@ int vcu_enc_encode(struct venc_vcu_inst *vcu, unsigned int bs_mode,
+ 		mtk_vcodec_debug(vcu, " num_planes = %d input (dmabuf:%lx fd:%x), metafd %x metasize %d %llx",
+ 			frm_buf->num_planes,
+ 			(unsigned long)frm_buf->fb_addr[0].dmabuf,
+-			out.input_fd[0], vsi->meta_fd, vsi->meta_size,
+-			vsi->meta_addr);
++			out.input_fd[0], *venc_vsi_field(vcu, meta_fd), *venc_vsi_field(vcu, meta_size),
++			*venc_vsi_field(vcu, meta_addr));
+ 	}
+ 
+ 	if (bs_buf) {
+@@ -615,7 +629,7 @@ int vcu_enc_encode(struct venc_vcu_inst *vcu, unsigned int bs_mode,
+ 				close_mapped_fd(out.input_fd[i]);
+ 		}
+ 		if (frm_buf->has_meta) {
+-			close_mapped_fd(vsi->meta_fd);
++			close_mapped_fd(*venc_vsi_field(vcu, meta_fd));
+ 			dma_buf_put(frm_buf->meta_dma);
+ 		}
+ 	}
+diff --git a/drivers/media/platform/mtk-vcodec/venc_vcu_if.h b/drivers/media/platform/mtk-vcodec/venc_vcu_if.h
+index a4af96534..232283670 100644
+--- a/drivers/media/platform/mtk-vcodec/venc_vcu_if.h
++++ b/drivers/media/platform/mtk-vcodec/venc_vcu_if.h
+@@ -33,6 +33,7 @@ struct venc_vcu_inst {
+ 	int is_key_frm;
+ 	unsigned int inst_addr;
+ 	void *vsi;
++	bool legacy_abi;
+ 	enum ipi_id id;
+ 	struct mtk_vcodec_ctx *ctx;
+ 	struct platform_device *dev;
+@@ -41,6 +42,16 @@ struct venc_vcu_inst {
+ 	ipi_handler_t handler;
+ 	struct mutex *ctx_ipi_binding;
+ };
++
++/* pointer to a field of the shared struct venc_vsi placed after config */
++#define venc_vsi_field(vcu, field)					\
++	((vcu)->legacy_abi ?						\
++	 &((struct venc_vsi_legacy *)(vcu)->vsi)->field :		\
++	 &((struct venc_vsi *)(vcu)->vsi)->field)
++
++#define venc_legacy_tsvc(vcu)						\
++	(&((struct venc_vsi_legacy *)(vcu)->vsi)->tsvc)
++
+ int vcu_enc_ipi_handler(void *data, unsigned int len, void *priv);
+ int vcu_enc_init(struct venc_vcu_inst *vcu);
+ int vcu_enc_query_cap(struct venc_vcu_inst *vcu, unsigned int id, void *out);
+diff --git a/drivers/media/platform/mtk-vcu/mtk_vcu.c b/drivers/media/platform/mtk-vcu/mtk_vcu.c
+index bf7130eed..23af60468 100644
+--- a/drivers/media/platform/mtk-vcu/mtk_vcu.c
++++ b/drivers/media/platform/mtk-vcu/mtk_vcu.c
+@@ -124,6 +124,26 @@ inline unsigned int ipi_id_to_inst_id(int id)
+ 		return VCU_VENC;
+ }
+ 
++/*
++ * The 4.14 daemons number the IPIs with two decoders (S263 and XVID) that no
++ * longer exist here, placed right after H263.
++ */
++#define IPI_LEGACY_REMOVED	2
++
++static int ipi_id_to_legacy(int id)
++{
++	return id > IPI_VDEC_H263 ? id + IPI_LEGACY_REMOVED : id;
++}
++
++static int ipi_id_from_legacy(int id)
++{
++	if (id <= IPI_VDEC_H263)
++		return id;
++	if (id <= IPI_VDEC_H263 + IPI_LEGACY_REMOVED)
++		return -EINVAL;
++	return id - IPI_LEGACY_REMOVED;
++}
++
+ #define vcu_dbg_log(fmt, arg...) do { \
+ 		if (vcu_ptr->enable_vcu_dbg_log) \
+ 			pr_info(fmt, ##arg); \
+@@ -298,6 +318,8 @@ struct mtk_vcu {
+ 	atomic_t ipi_got[VCU_CODEC_MAX];
+ 	atomic_t ipi_done[VCU_CODEC_MAX];
+ 	struct share_obj user_obj[VCU_CODEC_MAX];
++	/* the daemon uses the ABI of the 4.14 kernels */
++	bool legacy_abi;
+ 	dev_t vcu_devno;
+ 	struct cdev *vcu_cdev;
+ 	struct class *vcu_class;
+@@ -483,22 +505,43 @@ int vcu_ipi_send(struct platform_device *pdev,
+ }
+ EXPORT_SYMBOL_GPL(vcu_ipi_send);
+ 
+-static int vcu_ipi_get(struct mtk_vcu *vcu, unsigned long arg)
++bool vcu_is_legacy(struct platform_device *pdev)
+ {
++	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
++
++	return vcu != NULL && READ_ONCE(vcu->legacy_abi);
++}
++EXPORT_SYMBOL_GPL(vcu_is_legacy);
++
++static void vcu_set_legacy(struct mtk_vcu *vcu, bool legacy)
++{
++	if (READ_ONCE(vcu->legacy_abi) == legacy)
++		return;
++
++	WRITE_ONCE(vcu->legacy_abi, legacy);
++	pr_info("[VCU] %s uses the %s ABI\n", current->comm,
++		legacy ? "4.14" : "4.19");
++}
++
++static int vcu_ipi_get(struct mtk_vcu *vcu, unsigned long arg, bool legacy)
++{
++	unsigned long obj_size = legacy ? sizeof(struct share_obj_legacy) :
++					  sizeof(struct share_obj);
+ 	unsigned int i = 0;
+ 	int ret;
+ 	unsigned char *user_data_addr = NULL;
+ 	struct share_obj share_buff_data;
+ 
+ 	user_data_addr = (unsigned char *)arg;
+-	ret = (long)copy_from_user(&share_buff_data, user_data_addr,
+-				   (unsigned long)sizeof(struct share_obj));
++	ret = (long)copy_from_user(&share_buff_data, user_data_addr, obj_size);
+ 	if (ret != 0) {
+ 		pr_info("[VCU] %s(%d) Copy data from user failed!\n",
+ 			__func__, __LINE__);
+ 		return -EINVAL;
+ 	}
+ 
++	if (legacy)
++		share_buff_data.id = ipi_id_from_legacy(share_buff_data.id);
+ 	i = ipi_id_to_inst_id(share_buff_data.id);
+ 
+ 	/* mutex protection here is unnecessary, since different app service
+@@ -514,8 +557,14 @@ static int vcu_ipi_get(struct mtk_vcu *vcu, unsigned long arg)
+ 			vcu->vcuid, i, ret, __func__);
+ 		return ret;
+ 	}
+-	ret = copy_to_user(user_data_addr, &vcu->user_obj[i],
+-			   (unsigned long)sizeof(struct share_obj));
++	share_buff_data = vcu->user_obj[i];
++	if (legacy) {
++		/* messages only grew at the end: drop what it doesn't know */
++		share_buff_data.id = ipi_id_to_legacy(share_buff_data.id);
++		share_buff_data.len = min_t(u32, share_buff_data.len,
++					    SHARE_BUF_SIZE_LEGACY);
++	}
++	ret = copy_to_user(user_data_addr, &share_buff_data, obj_size);
+ 	if (ret != 0) {
+ 		pr_info("[VCU] %s(%d) Copy data to user failed!\n",
+ 			__func__, __LINE__);
+@@ -526,7 +575,7 @@ static int vcu_ipi_get(struct mtk_vcu *vcu, unsigned long arg)
+ 	return ret;
+ }
+ 
+-static int vcu_log_get(struct mtk_vcu *vcu, unsigned long arg)
++static int vcu_log_get(struct mtk_vcu *vcu, unsigned long arg, bool legacy)
+ {
+ 	int ret;
+ 	unsigned char *user_data_addr = NULL;
+@@ -541,8 +590,13 @@ static int vcu_log_get(struct mtk_vcu *vcu, unsigned long arg)
+ 		return ret;
+ 	}
+ 
+-	ret = copy_to_user(user_data_addr, vcu->vdec_log_info,
+-			   (unsigned long)sizeof(struct log_test_nofuse));
++	if (legacy)
++		ret = copy_to_user(user_data_addr,
++				   vcu->vdec_log_info->log_info,
++				   (unsigned long)sizeof(struct log_test_legacy));
++	else
++		ret = copy_to_user(user_data_addr, vcu->vdec_log_info,
++				   (unsigned long)sizeof(struct log_test_nofuse));
+ 	if (ret != 0) {
+ 		pr_info("[VCU] %s(%d) Copy data to user failed!\n",
+ 			__func__, __LINE__);
+@@ -1877,11 +1931,47 @@ static long mtk_vcu_unlocked_ioctl(struct file *file, unsigned int cmd,
+ 	struct mem_obj mem_buff_data;
+ 	struct mtk_vcu_queue *vcu_queue =
+ 		(struct mtk_vcu_queue *)file->private_data;
++	int legacy_id;
+ 
+ 	vcu_dev = (struct mtk_vcu *)vcu_queue->vcu;
+ 	dev = vcu_dev->dev;
+ 	switch (cmd) {
++	case VCU_SET_OBJECT_LEGACY:
++		vcu_set_legacy(vcu_dev, true);
++		user_data_addr = (unsigned char *)arg;
++		memset(&share_buff_data, 0, sizeof(share_buff_data));
++		ret = (long)copy_from_user(&share_buff_data, user_data_addr,
++			(unsigned long)sizeof(struct share_obj_legacy));
++		legacy_id = share_buff_data.id;
++		share_buff_data.id = ipi_id_from_legacy(legacy_id);
++		if (ret != 0L || share_buff_data.id >= (int)IPI_MAX ||
++		    share_buff_data.id < (int)IPI_VCU_INIT) {
++			pr_info_ratelimited("[VCU] %s(%d) Copy data from user failed! id %d\n",
++			       __func__, __LINE__, legacy_id);
++			return -EINVAL;
++		}
++		vcu_ipi_handler(vcu_dev, &share_buff_data);
++		share_buff_data.id = legacy_id;
++		ret = (long)copy_to_user(user_data_addr, &share_buff_data,
++			(unsigned long)sizeof(struct share_obj_legacy));
++		if (ret != 0L) {
++			pr_info("[VCU] %s(%d) Copy data to user failed!\n",
++			       __func__, __LINE__);
++			return -EINVAL;
++		}
++		break;
++	case VCU_GET_OBJECT_LEGACY:
++		vcu_set_legacy(vcu_dev, true);
++		ret = vcu_ipi_get(vcu_dev, arg, true);
++		break;
++#if !IS_ENABLED(CONFIG_VIDEO_MEDIATEK_VCODEC_LEGACY)
++	case VCU_GET_LOG_OBJECT_LEGACY:
++		vcu_set_legacy(vcu_dev, true);
++		ret = vcu_log_get(vcu_dev, arg, true);
++		break;
++#endif
+ 	case VCU_SET_OBJECT:
++		vcu_set_legacy(vcu_dev, false);
+ 		user_data_addr = (unsigned char *)arg;
+ 		ret = (long)copy_from_user(&share_buff_data, user_data_addr,
+ 			(unsigned long)sizeof(struct share_obj));
+@@ -1901,10 +1991,11 @@ static long mtk_vcu_unlocked_ioctl(struct file *file, unsigned int cmd,
+ 		}
+ 		break;
+ 	case VCU_GET_OBJECT:
+-		ret = vcu_ipi_get(vcu_dev, arg);
++		vcu_set_legacy(vcu_dev, false);
++		ret = vcu_ipi_get(vcu_dev, arg, false);
+ 		break;
+ 	case VCU_GET_LOG_OBJECT:
+-		ret = vcu_log_get(vcu_dev, arg);
++		ret = vcu_log_get(vcu_dev, arg, false);
+ 		break;
+ #if !IS_ENABLED(CONFIG_VIDEO_MEDIATEK_VCODEC_LEGACY)
+ 	case VCU_SET_LOG_OBJECT:
+@@ -2047,7 +2138,7 @@ static long mtk_vcu_unlocked_ioctl(struct file *file, unsigned int cmd,
+ 		ret = vcu_wait_gce_callback(vcu_dev, arg);
+ 		break;
+ 	default:
+-		dev_err(dev, "[VCU] Unknown cmd\n");
++		dev_err_ratelimited(dev, "[VCU] Unknown cmd 0x%x\n", cmd);
+ 		break;
+ 	}
+ 
+@@ -2106,6 +2197,11 @@ static long mtk_vcu_unlocked_compat_ioctl(struct file *file, unsigned int cmd,
+ 
+ 	switch (cmd) {
+ 	case COMPAT_VCU_SET_OBJECT:
++	case VCU_SET_OBJECT_LEGACY:
++	case VCU_GET_OBJECT_LEGACY:
++#if !IS_ENABLED(CONFIG_VIDEO_MEDIATEK_VCODEC_LEGACY)
++	case VCU_GET_LOG_OBJECT_LEGACY:
++#endif
+ 	case VCU_GET_OBJECT:
+ 	case VCU_GET_LOG_OBJECT:
+ #if !IS_ENABLED(CONFIG_VIDEO_MEDIATEK_VCODEC_LEGACY)
+@@ -2188,7 +2284,7 @@ static long mtk_vcu_unlocked_compat_ioctl(struct file *file, unsigned int cmd,
+ 			return err;
+ 		break;
+ 	default:
+-		pr_err("[VCU] Invalid cmd_number 0x%x.\n", cmd);
++		pr_err_ratelimited("[VCU] Invalid cmd_number 0x%x.\n", cmd);
+ 		break;
+ 	}
+ 	return ret;
+@@ -2271,6 +2367,10 @@ int vcu_get_log(char *val, unsigned int val_len)
+ 	int len;
+ 	int wait_cnt = 0;
+ 
++	/* the 4.14 daemons can't answer, and the wait below has no timeout */
++	if (vcu_ptr != NULL && READ_ONCE(vcu_ptr->legacy_abi))
++		return -EOPNOTSUPP;
++
+ 	if (vcu_ptr != NULL &&
+ 		vcu_ptr->vdec_log_info != NULL &&
+ 		val != NULL && val_len <= 1024) {
+diff --git a/drivers/media/platform/mtk-vcu/mtk_vcu.h b/drivers/media/platform/mtk-vcu/mtk_vcu.h
+index 83993fdbf..e738cbf77 100644
+--- a/drivers/media/platform/mtk-vcu/mtk_vcu.h
++++ b/drivers/media/platform/mtk-vcu/mtk_vcu.h
+@@ -295,6 +295,12 @@ extern void venc_encode_pmqos_gce_end(void *ctx_end,
+ 		unsigned int core_id, int job_cnt);
+ extern void vdec_check_release_lock(void *ctx_check);
+ extern void mtk_vcodec_gce_timeout_dump(void *ctx);
++/**
++ * vcu_is_legacy - whether the daemon speaks the ABI of the 4.14 kernels
++ *
++ * @pdev:       VCU platform device
++ **/
++bool vcu_is_legacy(struct platform_device *pdev);
+ int vcu_set_log(const char *val);
+ int vcu_get_log(char *val, unsigned int val_len);
+ 
+diff --git a/include/uapi/linux/mtk_vcu_controls.h b/include/uapi/linux/mtk_vcu_controls.h
+index 14749d6d8..0ea5173ca 100644
+--- a/include/uapi/linux/mtk_vcu_controls.h
++++ b/include/uapi/linux/mtk_vcu_controls.h
+@@ -8,6 +8,7 @@
+ #define __UAPI_MTK_VCU_CONTROLS_H__
+ 
+ #define SHARE_BUF_SIZE 80
++#define SHARE_BUF_SIZE_LEGACY 72
+ #define LOG_INFO_SIZE 1024
+ #define VCODEC_CMDQ_CMD_MAX           (2048)
+ 
+@@ -229,5 +230,24 @@ struct log_test_nofuse {
+ 	char log_info[LOG_INFO_SIZE];
+ };
+ 
++/*
++ * ABI of the vpud daemon shipped with the Android 11 (kernel 4.14) vendor of
++ * MT6785 devices. The message is a prefix of struct share_obj and the log
++ * buffer has no type field, which gives these commands other numbers.
++ */
++struct share_obj_legacy {
++	s32 id;
++	u32 len;
++	unsigned char share_buf[SHARE_BUF_SIZE_LEGACY];
++};
++
++struct log_test_legacy {
++	char log_info[LOG_INFO_SIZE];
++};
++
++#define VCU_SET_OBJECT_LEGACY	_IOW('v', 0, struct share_obj_legacy)
++#define VCU_GET_OBJECT_LEGACY	_IOWR('v', 10, struct share_obj_legacy)
++#define VCU_GET_LOG_OBJECT_LEGACY	_IOW('v', 11, struct log_test_legacy)
++
+ #endif
+ 
+-- 
+2.43.0
+
