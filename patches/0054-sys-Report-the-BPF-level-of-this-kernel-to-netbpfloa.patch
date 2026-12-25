@@ -1,0 +1,117 @@
+From bdf637238bcc89e6ebb436b89b2f84bc2d8268d8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 14:20:09 +0000
+Subject: [PATCH] sys: Report the BPF level of this kernel to netbpfload and
+ netd
+
+Android 16 does not start on a kernel older than 5.4 and Android 17 on one
+older than 5.10. netbpfload looks at uname() and leaves, init reboots with
+"bpfloader-failed", and netd refuses to attach its programs. HyperOS 4
+(Android 17) stopped there with this kernel, 15 seconds into the boot. ROMs
+such as LunarisAOSP change that check in their own netbpfload.
+
+The BPF of 5.10 that they need is already backported here, so report 5.10 to
+those two processes, and the real release to everything else.
+
+Checked in the emulator with the netbpfload, bpfloader and libnetd_updatable of
+the Android 17 emulator image: without this change it stops at the same message
+as the phone, with it every network program loads and the 14 cgroup hooks are
+attached and pass traffic.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config |  4 ++++
+ init/Kconfig                             | 19 +++++++++++++++++
+ kernel/sys.c                             | 26 ++++++++++++++++++++++++
+ 3 files changed, 49 insertions(+)
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index 571d39141..7e92af86a 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -178,3 +178,7 @@ CONFIG_BLK_WBT_MQ=y
+ 
+ # Extra cpufreq governor (schedutil stays default)
+ CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
++
++# Android 16 and 17 (HyperOS 4): netbpfload and netd require the BPF of 5.4 / 5.10
++CONFIG_ANDROID_BPF_UNAME=y
++CONFIG_ANDROID_BPF_UNAME_RELEASE="5.10.249"
+diff --git a/init/Kconfig b/init/Kconfig
+index be086023d..3a59fbc38 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1670,6 +1670,25 @@ config KALLSYMS_BASE_RELATIVE
+ 
+ # syscall, maps, verifier
+ 
++config ANDROID_BPF_UNAME
++	bool "Report the BPF level of this kernel to the network code of Android"
++	depends on BPF_SYSCALL
++	default n
++	help
++	  netbpfload and netd of Android 16 refuse kernels older than 5.4 by
++	  looking at uname(), and those of Android 16 QPR2 and Android 17 the
++	  ones older than 5.10, even if the BPF features they use are
++	  backported. Report another release to those two processes only; the
++	  rest of the system sees the real one.
++
++	  Say N unless the BPF of this kernel is at least that of the release
++	  below.
++
++config ANDROID_BPF_UNAME_RELEASE
++	string "Release to report"
++	depends on ANDROID_BPF_UNAME
++	default "5.10.249"
++
+ config BPF_LSM
+ 	bool "LSM Instrumentation with BPF"
+ 	depends on BPF_SYSCALL
+diff --git a/kernel/sys.c b/kernel/sys.c
+index fa98ba2e9..f23602783 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -1240,6 +1240,31 @@ static int override_release(char __user *release, size_t len)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_ANDROID_BPF_UNAME
++/*
++ * Android 16 does not start on a kernel older than 5.4, nor Android 17 on one
++ * older than 5.10: netbpfload makes init reboot ("bpfloader-failed") and netd
++ * does not attach its programs. What they need is the BPF of those versions,
++ * which is backported here, so these two are told so. Everything else, and the
++ * user, gets the real version.
++ */
++static void override_bpf_release(struct new_utsname *uts)
++{
++	char comm[TASK_COMM_LEN];
++
++	/* Not for apps, which can take any name */
++	if (from_kuid_munged(&init_user_ns, current_uid()) >= 10000)
++		return;
++
++	get_task_comm(comm, current->group_leader);
++	if (!strcmp(comm, "netbpfload") || !strcmp(comm, "netd"))
++		strlcpy(uts->release, CONFIG_ANDROID_BPF_UNAME_RELEASE,
++			sizeof(uts->release));
++}
++#else
++static inline void override_bpf_release(struct new_utsname *uts) { }
++#endif
++
+ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+ {
+ 	struct new_utsname tmp;
+@@ -1247,6 +1272,7 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+ 	down_read(&uts_sem);
+ 	memcpy(&tmp, utsname(), sizeof(tmp));
+ 	up_read(&uts_sem);
++	override_bpf_release(&tmp);
+ 	if (copy_to_user(name, &tmp, sizeof(tmp)))
+ 		return -EFAULT;
+ 
+-- 
+2.43.0
+

@@ -72,6 +72,7 @@ compila `Image.gz-dtb` + módulos.
 | **0051** | ROMs de 4.14: puerto Type-C también en `/sys/class/dual_role_usb` |
 | **0052** | Infrarrojo: `/dev/irtx`, el que usa el servicio de estas ROMs |
 | **0053** | ROMs de 4.14: nodos de refuerzo al tocar y al abrir aplicaciones (`/proc/perfmgr/boost_ctrl`, `cpufreq/mtk`) |
+| **0054** | Android 16 y 17: `netbpfload` y `netd` ven la versión `5.10.249`; exigen 5.4 o 5.10 y, si no, el teléfono se reinicia (`bpfloader-failed`). El resto del sistema sigue viendo 4.19 |
 
 ## ROMs hechas para el kernel 4.14 (parches 0047-0053)
 
@@ -101,6 +102,27 @@ entorno seguro de verdad: haz copia de tus datos.
 
 Si no arranca, restaura en TWRP la copia de Boot de tu ROM: el zip solo
 cambia esa partición.
+
+## HyperOS 4 (Android 17) y el parche 0054
+
+El cargador BPF de Android 16 no acepta un kernel anterior a 5.4, y el de
+Android 17 uno anterior a 5.10. LunarisAOSP cambia esa comprobación en la
+propia ROM; un port de HyperOS 4 no, y con este kernel se reiniciaba a los
+17 segundos. Lo que esas versiones necesitan de verdad es el BPF de 5.10, que
+este kernel ya tiene portado, así que el parche 0054 se lo dice a esos dos
+programas y a nadie más: no es un 5.10, y en "Acerca del teléfono" sigue
+saliendo 4.19.
+
+Se comprobó en el emulador con el `netbpfload`, el `bpfloader` y la parte de
+`netd` de la imagen oficial de Android 17: sin el parche se paran con el mismo
+mensaje que el teléfono; con él se cargan todos los programas de red y los 14
+enganches funcionan con tráfico real. **HyperOS 4 entero todavía no se ha
+visto arrancar con este kernel.**
+
+Con el bootloader original de Xiaomi hace falta además que la imagen `boot`
+lleve dentro una copia del `dtbo` del teléfono (el instalador normal aún no la
+pone): ese bootloader rechaza un `dtbo` sin firmar de Xiaomi y le da al kernel
+el árbol de dispositivos de 4.14.
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 

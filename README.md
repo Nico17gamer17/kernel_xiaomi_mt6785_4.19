@@ -21,6 +21,10 @@ all of it.
 > glitches now and then, see the
 > [Lunaris fix](ksu-modules/lunaris_fix) module. Restore the `boot` backup
 > to go back: a 4.14 zip without its own device tree is not enough.
+>
+> HyperOS 4 (Android 17) ports: patch 0054 gets past the kernel version
+> check that rebooted the phone (`bpfloader-failed`). A full boot has not
+> been seen yet.
 
 > ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
 > The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is
@@ -334,6 +338,7 @@ The patches live in [`patches/`](patches) and are applied in order with
 | 0050–0051 | 4.14 ROMs: old names of the USB controllers (gadget and OTG storage), `dual_role_usb` class |
 | 0052 | Infrared: `/dev/irtx` |
 | 0053 | 4.14 ROMs: touch and launch boost nodes |
+| 0054 | Android 16/17: report the BPF level (5.10) to `netbpfload` and `netd` only |
 
 ## Building
 
