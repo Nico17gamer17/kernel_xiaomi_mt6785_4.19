@@ -1,0 +1,179 @@
+From bbd50eb67ea0e07df6486d868027cabe37e151e1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 17:50:48 +0000
+Subject: [PATCH] nfc: pn553: Power the secure element: free GPIO168 from the
+ eMMC host
+
+HyperOS 4 (Android 17) froze after the lock screen. With the report added in
+the previous patch the log names the command that the secure OS never
+answers: it comes from the secure element service, just after the P61 driver
+"powered on" the chip and enabled its SPI clock. com.android.se waited in
+ISecureElement.init() for as long as the phone was on, and the secure OS runs
+one command at a time, so the fingerprint and the others waited behind it.
+With the 4.14 kernel the same command ends in 50 ms.
+
+GPIO168 (VEN) powers the NFC chip and the secure element inside it. It is
+also MSDC0_DAT0, and the device tree enables the eMMC host. begonia has UFS,
+so the driver returns -ENODEV, but the driver core has already applied the
+"default" pins of the node and nobody gives them back. That happens after the
+NFC driver has set the pin up. gpio_set_value() only writes the output
+register, so the pin stays in eMMC mode and the chip without power.
+
+An earlier fix changed the calls of the NFC service to
+gpio_direction_output(), which also restores the GPIO mode, but not those of
+the secure element. So:
+- Use gpio_direction_output() in the rest of the driver too.
+- Disable the eMMC host in the base device tree. The microSD host is a
+  different one and does not change.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ .../boot/dts/mediatek/cust_mt6785_msdc.dtsi   |  7 +++-
+ drivers/nfc/pn553.c                           | 32 +++++++++----------
+ 2 files changed, 22 insertions(+), 17 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/cust_mt6785_msdc.dtsi b/arch/arm64/boot/dts/mediatek/cust_mt6785_msdc.dtsi
+index 08773558c..83bff2577 100644
+--- a/arch/arm64/boot/dts/mediatek/cust_mt6785_msdc.dtsi
++++ b/arch/arm64/boot/dts/mediatek/cust_mt6785_msdc.dtsi
+@@ -7,8 +7,13 @@
+  ********************************************/
+ #include <dt-bindings/gpio/gpio.h>
+ 
++/*
++ * begonia has UFS and no eMMC. The driver leaves this host alone on a UFS boot,
++ * but only after the driver core has given it its pins, and GPIO168 (DAT0) is
++ * the enable pin of the NFC chip and its secure element here.
++ */
+ &mmc0 {
+-	status = "okay";
++	status = "disabled";
+ 	host-index = <0>;
+ 	pinctrl-names = "default", "state_uhs";
+ 	pinctrl-0 = <&mmc0_pins_default>;
+diff --git a/drivers/nfc/pn553.c b/drivers/nfc/pn553.c
+index 8ad3b2165..515194b32 100644
+--- a/drivers/nfc/pn553.c
++++ b/drivers/nfc/pn553.c
+@@ -827,7 +827,7 @@ long pn544_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 					if (pn544_dev->nfc_ven_enabled == false) {
+ 						/* provide power to NFCC if, NFC service not provided */
+ 						dev_warn(&pn544_dev->client->dev, "set ven HIGHT\n");
+-						gpio_set_value(pn544_dev->
++						gpio_direction_output(pn544_dev->
+ 							       ven_gpio, 1);
+ 						msleep(10);
+ 					}
+@@ -914,7 +914,7 @@ long pn544_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 					     false)
+ 					    && !(pn544_dev->secure_timer_cnt)) {
+ 						dev_warn(&pn544_dev->client->dev, "set ven LOW\n");
+-						gpio_set_value(pn544_dev->
++						gpio_direction_output(pn544_dev->
+ 							       ven_gpio, 0);
+ 						msleep(10);
+ 					}
+@@ -1026,7 +1026,7 @@ long pn544_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 						PN80T_EXT_PMU_SCHEME)
+ 					    && !(pn544_dev->secure_timer_cnt)) {
+ 						dev_warn(&pn544_dev->client->dev, "set ven LOW\n");
+-						gpio_set_value(pn544_dev->
++						gpio_direction_output(pn544_dev->
+ 							       ven_gpio, 0);
+ 						msleep(10);
+ 					}
+@@ -1056,7 +1056,7 @@ long pn544_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 							PN80T_EXT_PMU_SCHEME)) {
+ 							/* provide power to NFCC if, NFC service not provided */
+ 							dev_warn(&pn544_dev->client->dev, "set ven HIGHT\n");
+-							gpio_set_value
++							gpio_direction_output
+ 							    (pn544_dev->
+ 							     ven_gpio, 1);
+ 							msleep(10);
+@@ -1121,7 +1121,7 @@ long pn544_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 						    nfc_ven_enabled == false) {
+ 							/* provide power to NFCC if, NFC service not provided */
+ 							dev_warn(&pn544_dev->client->dev, "set ven HIGHT\n");
+-							gpio_set_value
++							gpio_direction_output
+ 							    (pn544_dev->
+ 							     ven_gpio, 1);
+ 							msleep(10);
+@@ -1387,7 +1387,7 @@ static void secure_timer_workqueue(struct work_struct *Wq)
+ #ifndef VEN_ALWAYS_ON
+ 		if (g_pn544_dev->nfc_service_pid == 0x00) {
+ 			dev_warn(&pn544_dev->client->dev, "set ven LOW\n");
+-			gpio_set_value(g_pn544_dev->ven_gpio, 0);
++			gpio_direction_output(g_pn544_dev->ven_gpio, 0);
+ 			printk(KERN_INFO
+ 			       "secure_timer_callback :make ven_gpio low, state = %d",
+ 			       current_state);
+@@ -1738,10 +1738,10 @@ static int pn544_probe(struct i2c_client *client,
+ 	msleep(5);		/* VBAT--> VDDIO(HIGH) + Guardtime of min 5ms --> VEN(HIGH) */
+ 	/* VEN toggle(reset) to proceed */
+ 	dev_warn(&client->dev, "set ven LOW\n");
+-	gpio_set_value(g_pn544_dev->ven_gpio, 0);
++	gpio_direction_output(g_pn544_dev->ven_gpio, 0);
+ 	msleep(5);
+ 	dev_warn(&client->dev, "set ven HIGHT\n");
+-	gpio_set_value(g_pn544_dev->ven_gpio, 1);
++	gpio_direction_output(g_pn544_dev->ven_gpio, 1);
+ #endif
+ 
+ #if HWINFO
+@@ -1871,7 +1871,7 @@ static struct i2c_driver pn544_driver = {
+ static int nfcc_reboot(struct notifier_block *notifier, unsigned long val,
+ 		       void *v)
+ {
+-	gpio_set_value(disable_ctrl, 1);
++	gpio_direction_output(disable_ctrl, 1);
+ 	return NOTIFY_OK;
+ }
+ 
+@@ -1906,13 +1906,13 @@ static void check_hw_info(void)
+ 	 * */
+ 	pr_info("%s :Ven Reset \n", __func__);
+ 	dev_warn(&pn544_dev->client->dev, "set ven HIGHT\n");
+-	gpio_set_value(pn544_dev->ven_gpio, 1);
++	gpio_direction_output(pn544_dev->ven_gpio, 1);
+ 	msleep(10);
+ 	dev_warn(&pn544_dev->client->dev, "set ven LOW\n");
+-	gpio_set_value(pn544_dev->ven_gpio, 0);
++	gpio_direction_output(pn544_dev->ven_gpio, 0);
+ 	msleep(10);
+ 	dev_warn(&pn544_dev->client->dev, "set ven HIGHT\n");
+-	gpio_set_value(pn544_dev->ven_gpio, 1);
++	gpio_direction_output(pn544_dev->ven_gpio, 1);
+ 	msleep(10);
+ 	ret = i2c_master_send(pn544_dev->client, cmd_reset_nci, 4);
+ 
+@@ -1928,20 +1928,20 @@ static void check_hw_info(void)
+ 		pr_err("%s : write failed\n", __func__);
+ 		pr_info("%s power on with firmware\n", __func__);
+ 		dev_warn(&pn544_dev->client->dev, "set ven HIGHT\n");
+-		gpio_set_value(pn544_dev->ven_gpio, 1);
++		gpio_direction_output(pn544_dev->ven_gpio, 1);
+ 		msleep(10);
+ 		if (pn544_dev->firm_gpio) {
+ 			p61_update_access_state(pn544_dev, P61_STATE_DWNLD,
+ 						true);
+ 			dev_warn(&pn544_dev->client->dev, "set firmware HIGHT\n");
+-			gpio_set_value(pn544_dev->firm_gpio, 1);
++			gpio_direction_output(pn544_dev->firm_gpio, 1);
+ 		}
+ 		msleep(10);
+ 		dev_warn(&pn544_dev->client->dev, "set ven LOW\n");
+-		gpio_set_value(pn544_dev->ven_gpio, 0);
++		gpio_direction_output(pn544_dev->ven_gpio, 0);
+ 		msleep(10);
+ 		dev_warn(&pn544_dev->client->dev, "set ven HIGHT\n");
+-		gpio_set_value(pn544_dev->ven_gpio, 1);
++		gpio_direction_output(pn544_dev->ven_gpio, 1);
+ 		msleep(10);
+ 		ret =
+ 		    i2c_master_send(pn544_dev->client, get_version_cmd,
+-- 
+2.43.0
+

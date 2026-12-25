@@ -26,9 +26,10 @@ all of it.
 > check that rebooted the phone (`bpfloader-failed`), and one phone has
 > booted a port with it. Patch 0055 accepts its video daemon, which speaks
 > the protocol of the 4.14 kernels: with it the phone reaches the lock
-> screen, and froze there. Patch 0056 fixes the cause we found, a kernel-wide
-> lock held during each fingerprint command; it has not been tried on a
-> phone yet.
+> screen, and froze there. Patch 0056 stops that freeze from taking the whole
+> kernel with it, and its log named the cause: the secure element (the chip
+> behind NFC payments) had no power. Patch 0057 fixes that; it has not been
+> tried on a phone yet.
 
 > ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
 > The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is
@@ -345,6 +346,7 @@ The patches live in [`patches/`](patches) and are applied in order with
 | 0054 | Android 16/17: report the BPF level (5.10) to `netbpfload` and `netd` only |
 | 0055 | Video: accept the `vpud` daemon of 4.14 vendors (HyperOS ports), which froze the phone |
 | 0056 | Fingerprint: do not hold the CPU hotplug lock of the whole kernel during each command to the secure OS |
+| 0057 | NFC: power the secure element; the unused eMMC host took its enable pin (GPIO168) |
 
 ## Building
 

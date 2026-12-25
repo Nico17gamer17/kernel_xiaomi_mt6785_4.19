@@ -75,6 +75,7 @@ compila `Image.gz-dtb` + módulos.
 | **0054** | Android 16 y 17: `netbpfload` y `netd` ven la versión `5.10.249`; exigen 5.4 o 5.10 y, si no, el teléfono se reinicia (`bpfloader-failed`). El resto del sistema sigue viendo 4.19 |
 | **0055** | Vídeo: acepta el `vpud` de los vendor de 4.14 (ports de HyperOS), que usa mensajes de 72 bytes; sin esto repetía la orden sin parar y el teléfono se congelaba |
 | **0056** | Huella: cada orden a la TEE retenía el cerrojo de hotplug de todo el kernel; ahora usa uno propio. Avisa en el registro si la TEE no contesta en 10 s |
+| **0057** | NFC: da corriente al chip seguro (pagos). El nodo de la eMMC, que begonia no tiene, se quedaba con su pin de encendido (GPIO168); la TEE esperaba al chip para siempre |
 
 ## ROMs hechas para el kernel 4.14 (parches 0047-0053)
 
@@ -105,7 +106,7 @@ entorno seguro de verdad: haz copia de tus datos.
 Si no arranca, restaura en TWRP la copia de Boot de tu ROM: el zip solo
 cambia esa partición.
 
-## HyperOS 4 (Android 17) y los parches 0054-0056
+## HyperOS 4 (Android 17) y los parches 0054-0057
 
 El cargador BPF de Android 16 no acepta un kernel anterior a 5.4, y el de
 Android 17 uno anterior a 5.10. LunarisAOSP cambia esa comprobación en la
@@ -137,9 +138,21 @@ sigue escribiendo mensajes de batería hasta los 107. En el volcado de una app
 parada hay un hilo (por su posición, el JIT) bloqueado en `membarrier()`,
 que necesita el cerrojo de hotplug (`cpu_hotplug_lock`). El driver de la TEE lo
 tomaba como escritor en cada orden de huella. El parche 0056 le da un cerrojo
-propio y deja el del kernel solo en lectura. El registro no muestra qué tarea
-cerraba el bloqueo, así que es la causa más probable, no una certeza. **El
-parche 0056 compila, pero aún no se ha probado en un teléfono.**
+propio y deja el del kernel solo en lectura, y avisa en el registro de las
+órdenes que la TEE no contesta.
+
+Con él, el teléfono siguió dando problemas, pero el aviso señaló la orden: la
+del servicio del chip seguro (`com.android.se`), justo después de que el driver
+P61 lo "encendiera". La huella solo esperaba detrás, porque la TEE atiende una
+orden cada vez. Con el kernel 4.14 esa orden tarda 50 ms.
+
+El pin que enciende el NFC y su chip seguro es el GPIO168, que también puede
+ser el DAT0 de una eMMC. El árbol de dispositivos tenía activado el nodo de la
+eMMC. begonia usa UFS y el driver se retira, pero el kernel ya le había dado
+los pines y nadie los devuelve. `gpio_set_value()` no cambia el modo del pin,
+así que el chip seguía apagado. El parche 0057 desactiva ese nodo (la microSD es
+otro) y cambia esas llamadas por `gpio_direction_output()`, que sí lo recupera.
+**El parche 0057 compila, pero aún no se ha probado en un teléfono.**
 
 Con el bootloader original de Xiaomi hace falta además que la imagen `boot`
 lleve dentro una copia del `dtbo` del teléfono (el instalador normal aún no la
