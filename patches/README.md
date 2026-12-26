@@ -428,10 +428,19 @@ cpu_saver_big_max=1300
 color_saturation=115
 ```
 
-**WebUI (v2):** en KernelSU, pestaña Módulos, toca el módulo Begonia Tweaks
-para abrir su panel. Tiene estado de batería y consumo, perfiles y ajuste
-fino de carga, refresco de pantalla (lo aplica el módulo Display OC al
-reiniciar), color, Kprofiles, tope de CPU, GPU y audio. Cada cambio se
+**WebUI (v3):** en KernelSU, pestaña Módulos, toca el módulo Begonia Tweaks
+para abrir su panel. Está en español e inglés (selector arriba a la
+derecha) y tiene tres pantallas: **Datos** (batería, carga de cada núcleo,
+temperatura y relojes de la CPU, GPU, memoria y consumo; se renueva cada
+3 s mientras está abierta), **Ajustes** (CPU, GPU, Batería, Pantalla y
+Otros) e **Info** (versiones y lo que se aplicó en el último arranque).
+
+La v3 añade estos controles: governor, margen de schedutil e impulso de
+E/S, BORE, techo de GPU 806/850/900, 900 mA desde un PC, bloqueador de
+wakelocks, colores vivos, sensibilidad táctil, doble toque, fuerza de la
+vibración, linterna (no se guarda), TCP, cola de E/S y swappiness. No tiene
+controles para `hbm_mode`, `pd_*_watt`, `active_mic` ni `dynamic_fsync`,
+porque esos nodos solo guardan el número y no cambian nada. Cada cambio se
 aplica al momento y se guarda en el `.conf` para el siguiente arranque.
 
 Para aplicarlo sin reiniciar: `su -c sh /data/adb/modules/begonia_tweaks/apply.sh`.

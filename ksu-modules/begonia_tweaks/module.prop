@@ -1,6 +1,6 @@
 id=begonia_tweaks
 name=Begonia Tweaks
-version=2
-versionCode=2
+version=3
+versionCode=3
 author=begonia-kernel
-description=Control de carga, CPU, GPU, Kprofiles, color y refresco de pantalla y audio, con WebUI. Los ajustes se guardan en /data/adb/begonia_tweaks.conf
+description=CPU, GPU, battery, display, touch and sound controls for the begonia 4.19 kernel, with live stats. English and Spanish. | Controles y datos en vivo del kernel 4.19. Inglés y español.

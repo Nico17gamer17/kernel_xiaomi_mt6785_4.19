@@ -153,16 +153,29 @@ None of the kernel nodes remember their values across reboots. The
 adds a **WebUI**: in the KernelSU manager, open **Modules** and tap
 *Begonia Tweaks*.
 
-The panel has these tabs:
+The panel is in **English and Spanish** (selector at the top right; it
+starts in the language of the phone). It has three screens:
+
+- **Stats**, refreshed every 3 seconds while it is open: battery (level,
+  power, current, voltage, temperature, health, cycles), load of each CPU
+  core, CPU temperature and clocks, GPU load and clock, RAM and zram,
+  refresh rate, uptime and the drain monitor.
+- **Settings**, in the tabs below.
+- **About**: versions and what was applied at the last boot.
 
 | Tab | Controls |
 |---|---|
-| Status | Battery level, temperature, current, voltage, health and cycles, drain monitor, current refresh rate, Kprofiles mode, GPU clock |
-| Charging | Profiles (Health / Normal / Fast), charge limit, resume level, power cap, thermal guard and its temperatures, bypass |
-| Display | Refresh rate at boot (needs the Display OC module), red/green/blue, saturation, hue |
-| Performance | Kprofiles mode, CPU saver caps for the A55 and A76 clusters |
-| GPU | Min/max clock, touch boost, Kprofiles limits |
-| Audio | Headphone and mic gain, reset everything to stock |
+| CPU | Kprofiles mode, CPU saver caps for the A55 and A76 clusters, governor, schedutil margin and I/O boost, BORE |
+| GPU | Top speed (806/850/900 MHz), min/max clock, touch boost, Kprofiles limits |
+| Battery | Charging profiles, charge limit, resume level, power cap, 900 mA from a computer, thermal guard, bypass, wakelock blocker with the list of what kept the phone awake |
+| Display | Refresh rate at boot (needs the Display OC module), vivid colors, red/green/blue, saturation, hue |
+| Other | Touch sensitivity, double tap to wake, vibration strength, headphone and mic gain, flashlight level, TCP algorithm, I/O scheduler, swappiness |
+
+The flashlight is the only control that is not saved. Blocking the wrong
+wakelock can delay notifications or alarms; the ones of Android itself,
+the alarms and the modem are left out of the list. A ROM that writes the
+same nodes after boot (governor, swappiness, I/O scheduler) can replace
+the value of the module.
 
 Every change is applied immediately and saved to
 `/data/adb/begonia_tweaks.conf`, a plain `key=value` file you can also

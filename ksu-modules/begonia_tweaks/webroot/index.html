@@ -1,604 +1,319 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
 <title>Begonia Tweaks</title>
-<style>
-  :root {
-    --bg: #0f1115; --card: #181b22; --line: #262a33; --text: #e8eaef;
-    --muted: #9aa1ad; --accent: #4f8cff; --accent-soft: #1f2f4d;
-    --ok: #3ccf91; --warn: #f2b74a; --bad: #f2645a; --radius: 14px;
-  }
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body { margin: 0; background: var(--bg); color: var(--text);
-    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  body { padding: env(safe-area-inset-top) 0 72px; }
-  header { padding: 18px 16px 6px; }
-  header h1 { margin: 0; font-size: 22px; font-weight: 650; }
-  header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
-  nav { position: sticky; top: 0; z-index: 5; display: flex; gap: 6px;
-    overflow-x: auto; padding: 10px 12px; background: var(--bg);
-    border-bottom: 1px solid var(--line); scrollbar-width: none; }
-  nav::-webkit-scrollbar { display: none; }
-  nav button { flex: none; border: 1px solid var(--line); background: var(--card);
-    color: var(--muted); border-radius: 999px; padding: 7px 14px; font: inherit;
-    font-size: 14px; }
-  nav button.on { background: var(--accent-soft); border-color: var(--accent);
-    color: var(--text); }
-  main { padding: 12px; display: grid; gap: 12px; max-width: 720px; margin: 0 auto; }
-  section { display: none; gap: 12px; }
-  section.on { display: grid; }
-  .card { background: var(--card); border: 1px solid var(--line);
-    border-radius: var(--radius); padding: 14px; }
-  .card h2 { margin: 0 0 10px; font-size: 16px; font-weight: 600; }
-  .card .hint { color: var(--muted); font-size: 12.5px; margin: 8px 0 0; }
-  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .stat { background: var(--bg); border-radius: 10px; padding: 10px; }
-  .stat b { display: block; font-size: 18px; font-weight: 650;
-    font-variant-numeric: tabular-nums; }
-  .stat span { color: var(--muted); font-size: 12px; }
-  pre { margin: 0; white-space: pre-wrap; font: 12.5px/1.45 ui-monospace,
-    "Roboto Mono", monospace; color: var(--text); background: var(--bg);
-    border-radius: 10px; padding: 10px; }
-  .row { display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
-  .row:first-of-type { border-top: 0; }
-  .row label { flex: 1; }
-  .row small, .slider small { display: block; color: var(--muted); font-size: 12px; }
-  .row .switch { flex: none; }
-  .val { min-width: 64px; text-align: right; color: var(--accent);
-    font-variant-numeric: tabular-nums; font-weight: 600; }
-  .slider { padding: 10px 0; border-top: 1px solid var(--line); }
-  .slider:first-of-type { border-top: 0; }
-  .slider .top { display: flex; justify-content: space-between; margin-bottom: 6px; }
-  input[type=range] { width: 100%; accent-color: var(--accent); height: 28px; }
-  select { background: var(--bg); color: var(--text); border: 1px solid var(--line);
-    border-radius: 10px; padding: 8px 10px; font: inherit; min-width: 130px; }
-  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; }
-  .seg button, .btn { border: 1px solid var(--line); background: var(--bg);
-    color: var(--text); border-radius: 10px; padding: 10px 6px; font: inherit;
-    font-size: 14px; }
-  .seg button.on { background: var(--accent-soft); border-color: var(--accent); }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.danger { color: var(--bad); }
-  .btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-  .switch { position: relative; width: 48px; height: 28px; flex: none; }
-  .switch input { opacity: 0; width: 0; height: 0; }
-  .switch span { position: absolute; inset: 0; background: var(--line);
-    border-radius: 999px; transition: .2s; }
-  .switch span::after { content: ""; position: absolute; width: 22px; height: 22px;
-    left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: .2s; }
-  .switch input:checked + span { background: var(--accent); }
-  .switch input:checked + span::after { transform: translateX(20px); }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px;
-    font-size: 12px; background: var(--bg); color: var(--muted); }
-  .badge.ok { color: var(--ok); } .badge.warn { color: var(--warn); }
-  .missing { opacity: .45; pointer-events: none; }
-  #toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
-    background: #262b36; color: var(--text); padding: 10px 16px; border-radius: 12px;
-    font-size: 14px; opacity: 0; transition: opacity .25s; max-width: 92vw;
-    pointer-events: none; z-index: 10; }
-  #toast.show { opacity: 1; }
-  #nobridge { display: none; margin: 12px; }
-</style>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <h1>Begonia Tweaks</h1>
-  <p>Los cambios se aplican al momento y se guardan para el próximo arranque.</p>
+<header class="top">
+  <h1>BEGONIA</h1>
+  <canvas id="flower" aria-hidden="true"></canvas>
+  <div class="lang">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 2.6 4 5.6 4 9s-1 6.4-4 9c-3-2.6-4-5.6-4-9s1-6.4 4-9z"/></svg>
+    <select id="lang" data-i18n-aria="language">
+      <option value="en">English</option>
+      <option value="es">Español</option>
+    </select>
+  </div>
 </header>
 
-<nav id="tabs">
-  <button data-tab="estado" class="on">Estado</button>
-  <button data-tab="carga">Carga</button>
-  <button data-tab="pantalla">Pantalla</button>
-  <button data-tab="rendimiento">Rendimiento</button>
-  <button data-tab="gpu">GPU</button>
-  <button data-tab="audio">Audio</button>
-</nav>
-
-<div class="card" id="nobridge">
-  Abre esta página desde la pestaña Módulos de KernelSU: fuera de ella no
-  puede leer ni cambiar los ajustes.
-</div>
-
 <main>
-  <!-- ESTADO -->
-  <section id="estado" class="on">
+  <p class="card" id="nobridge" data-i18n="nobridge" hidden></p>
+
+  <!-- STATS -->
+  <section class="view" id="view-stats" hidden>
+    <h2 class="lead"><b data-i18n="lead_stats_a"></b> <span data-i18n="lead_stats_b"></span></h2>
+
     <div class="card">
-      <h2>Batería</h2>
-      <div class="stats">
-        <div class="stat"><b id="s_soc">–</b><span>Carga</span></div>
-        <div class="stat"><b id="s_temp">–</b><span>Temperatura</span></div>
-        <div class="stat"><b id="s_cur">–</b><span>Corriente</span></div>
-        <div class="stat"><b id="s_volt">–</b><span>Voltaje</span></div>
-        <div class="stat"><b id="s_health">–</b><span>Salud</span></div>
-        <div class="stat"><b id="s_cycles">–</b><span>Ciclos</span></div>
-      </div>
-      <p class="hint" id="s_chg">–</p>
+      <h3 data-i18n="battery"></h3>
+      <div class="big"><b id="s_soc">–</b><span id="s_chg">–</span></div>
+      <div class="bar"><i id="b_soc"></i></div>
+      <dl class="grid">
+        <div><dt data-i18n="power"></dt><dd id="s_watt">–</dd></div>
+        <div><dt data-i18n="current"></dt><dd id="s_cur">–</dd></div>
+        <div><dt data-i18n="voltage"></dt><dd id="s_volt">–</dd></div>
+        <div><dt data-i18n="temperature"></dt><dd id="s_temp">–</dd></div>
+        <div><dt data-i18n="cycles"></dt><dd id="s_cycles">–</dd></div>
+        <div><dt data-i18n="health"></dt><dd><span id="s_health">–</span><small id="s_full"></small></dd></div>
+      </dl>
     </div>
+
     <div class="card">
-      <h2>Consumo desde que desenchufaste</h2>
-      <pre id="s_mon">–</pre>
-      <div class="btns"><button class="btn" id="mon_reset">Empezar de cero</button></div>
+      <h3>CPU</h3>
+      <div class="big"><b id="s_load">–</b><span id="s_cputemp"></span></div>
+      <div class="cores" id="cores" role="img"></div>
+      <div class="meter"><span data-i18n="cores_little"></span><b id="s_cpu0">–</b><div class="bar"><i id="b_cpu0"></i></div></div>
+      <div class="meter"><span data-i18n="cores_big"></span><b id="s_cpu6">–</b><div class="bar"><i id="b_cpu6"></i></div></div>
     </div>
+
     <div class="card">
-      <h2>Sistema</h2>
-      <div class="stats">
-        <div class="stat"><b id="s_hz">–</b><span>Pantalla</span></div>
-        <div class="stat"><b id="s_kp">–</b><span>Kprofiles</span></div>
-        <div class="stat"><b id="s_gpu">–</b><span>GPU</span></div>
-      </div>
+      <h3>GPU</h3>
+      <div class="big"><b id="s_gpubusy">–</b><span id="s_gpu">–</span></div>
+      <div class="bar"><i id="b_gpu"></i></div>
+    </div>
+
+    <div class="card">
+      <h3 data-i18n="memory"></h3>
+      <div class="meter"><span>RAM</span><b id="s_ram">–</b><div class="bar"><i id="b_ram"></i></div></div>
+      <div class="meter"><span data-i18n="swap"></span><b id="s_swap">–</b><div class="bar"><i id="b_swap"></i></div></div>
+    </div>
+
+    <div class="card">
+      <h3 data-i18n="phone"></h3>
+      <dl class="rows">
+        <div><dt data-i18n="power_mode"></dt><dd id="s_kp">–</dd></div>
+        <div><dt data-i18n="screen"></dt><dd id="s_hz">–</dd></div>
+        <div><dt data-i18n="uptime"></dt><dd id="s_up">–</dd></div>
+      </dl>
+    </div>
+
+    <div class="card">
+      <h3 data-i18n="drain"></h3>
+      <div id="s_mon"></div>
+      <button class="btn small" id="mon_reset" data-i18n="drain_reset"></button>
     </div>
   </section>
 
-  <!-- CARGA -->
-  <section id="carga">
-    <div class="card" data-need="charge_profile">
-      <h2>Perfil de carga</h2>
-      <div class="seg" id="profile">
-        <button data-v="salud">Salud</button>
-        <button data-v="normal">Normal</button>
-        <button data-v="rapida">Rápida</button>
+  <!-- SETTINGS -->
+  <section class="view" id="view-settings">
+    <h2 class="lead"><b data-i18n="lead_set_a"></b> <span data-i18n="lead_set_b"></span></h2>
+
+    <div class="seg tabs" id="tabs">
+      <button data-tab="cpu" class="on">CPU</button>
+      <button data-tab="gpu">GPU</button>
+      <button data-tab="battery" data-i18n="battery"></button>
+      <button data-tab="display" data-i18n="tab_display"></button>
+      <button data-tab="other" data-i18n="tab_other"></button>
+    </div>
+
+    <!-- CPU -->
+    <div class="tab on" id="tab-cpu">
+      <div class="card" data-need="kprofiles_mode">
+        <h3><span data-i18n="power_mode"></span><button class="info" data-info="i_kp"></button></h3>
+        <div class="seg" id="kp">
+          <button data-v="0" data-i18n="off"></button>
+          <button data-v="1" data-i18n="battery"></button>
+          <button data-v="2" data-i18n="balanced"></button>
+          <button data-v="3" data-i18n="performance"></button>
+        </div>
+        <p class="hint" id="kp_hint"></p>
+        <p class="hint more" id="i_kp" data-i18n="i_kp" hidden></p>
       </div>
-      <p class="hint">Salud: hasta 80 %, 10 W, para a 40 °C. Normal: de fábrica.
-        Rápida: igual que normal en el cargador de pared (18 W ya es el máximo),
-        900 mA en USB de PC y para a 48 °C. <span id="profile_custom"></span></p>
+      <div class="card" data-need="cpu_saver cpu_saver_little_max">
+        <h3><span data-i18n="cpu_cap"></span><button class="info" data-info="i_cap"></button></h3>
+        <p class="hint more" id="i_cap" data-i18n="i_cap" hidden></p>
+        <label class="row"><span data-i18n="enabled"></span>
+          <span class="switch"><input type="checkbox" id="cpu_saver"><i></i></span></label>
+        <label class="row"><span data-i18n="cores_little"></span><select id="cpu_saver_little_max"></select></label>
+        <label class="row"><span data-i18n="cores_big"></span><select id="cpu_saver_big_max"></select></label>
+      </div>
+      <div class="card" data-need="cpu_governor cpu_freq_margin sched_bore">
+        <h3><span data-i18n="scheduling"></span><button class="info" data-info="i_sched"></button></h3>
+        <p class="hint more" id="i_sched" data-i18n="i_sched" hidden></p>
+        <label class="row" data-need="cpu_governor"><span data-i18n="governor"></span><select id="cpu_governor"></select></label>
+        <label class="slide" data-need="cpu_freq_margin"><span data-i18n="margin"></span><b id="v_cpu_freq_margin"></b>
+          <input type="range" id="cpu_freq_margin" min="0" max="100" step="5"></label>
+        <label class="row" data-need="cpu_iowait_boost"><span data-i18n="iowait"></span>
+          <span class="switch"><input type="checkbox" id="cpu_iowait_boost"><i></i></span></label>
+        <label class="row" data-need="sched_bore"><span data-i18n="bore"></span>
+          <span class="switch"><input type="checkbox" id="sched_bore"><i></i></span></label>
+      </div>
+    </div>
+
+    <!-- GPU -->
+    <div class="tab" id="tab-gpu">
+      <div class="card" data-need="gpu_min_clock">
+        <h3><span data-i18n="gpu_limits"></span><button class="info" data-info="i_gpu"></button></h3>
+        <p class="hint more" id="i_gpu" data-i18n="i_gpu" hidden></p>
+        <div class="field" data-need="gpu_level"><span data-i18n="gpu_top"></span>
+          <div class="seg" id="gpu_level">
+            <button data-v="0">806</button>
+            <button data-v="1">850</button>
+            <button data-v="2">900</button>
+          </div></div>
+        <label class="row"><span data-i18n="minimum"></span><select id="gpu_min_clock"></select></label>
+        <label class="row"><span data-i18n="maximum"></span><select id="gpu_max_clock"></select></label>
+      </div>
+      <div class="card" data-need="gpu_touch_boost">
+        <h3><span data-i18n="touch_boost"></span><button class="info" data-info="i_touch"></button></h3>
+        <p class="hint more" id="i_touch" data-i18n="i_touch" hidden></p>
+        <label class="row"><span data-i18n="enabled"></span>
+          <span class="switch"><input type="checkbox" id="gpu_touch_boost"><i></i></span></label>
+        <label class="row"><span data-i18n="frequency"></span><select id="gpu_touch_boost_freq"></select></label>
+        <label class="slide"><span data-i18n="duration"></span><b id="v_gpu_touch_boost_ms"></b>
+          <input type="range" id="gpu_touch_boost_ms" min="50" max="1000" step="10"></label>
+      </div>
+      <div class="card" data-need="gpu_kprofiles_link">
+        <h3><span data-i18n="gpu_link"></span><button class="info" data-info="i_link"></button></h3>
+        <p class="hint more" id="i_link" data-i18n="i_link" hidden></p>
+        <label class="row"><span data-i18n="enabled"></span>
+          <span class="switch"><input type="checkbox" id="gpu_kprofiles_link"><i></i></span></label>
+        <label class="row"><span data-i18n="gpu_batt_max"></span><select id="gpu_kprofiles_battery_max"></select></label>
+        <label class="row"><span data-i18n="gpu_perf_min"></span><select id="gpu_kprofiles_performance_min"></select></label>
+      </div>
+    </div>
+
+    <!-- BATTERY -->
+    <div class="tab" id="tab-battery">
+      <div class="card" data-need="charge_profile">
+        <h3><span data-i18n="chg_profile"></span><button class="info" data-info="i_prof"></button></h3>
+        <div class="seg" id="profile">
+          <button data-v="health" data-i18n="p_health"></button>
+          <button data-v="normal" data-i18n="p_normal"></button>
+          <button data-v="fast" data-i18n="p_fast"></button>
+        </div>
+        <p class="hint" id="prof_hint"></p>
+        <p class="hint more" id="i_prof" data-i18n="i_prof" hidden></p>
+      </div>
+      <div class="card" data-need="charge_limit charge_watt">
+        <h3 data-i18n="chg_limits"></h3>
+        <label class="slide" data-need="charge_limit"><span data-i18n="charge_limit"></span><b id="v_charge_limit"></b>
+          <input type="range" id="charge_limit" min="50" max="100" step="1"></label>
+        <label class="slide" data-need="charge_resume"><span data-i18n="charge_resume"></span><b id="v_charge_resume"></b>
+          <input type="range" id="charge_resume" min="40" max="99" step="1"></label>
+        <label class="slide" data-need="charge_watt"><span data-i18n="charge_watt"></span><b id="v_charge_watt"></b>
+          <input type="range" id="charge_watt" min="5" max="18" step="1"></label>
+        <label class="row" data-need="fast_charge"><span data-i18n="fast_charge"></span>
+          <span class="switch"><input type="checkbox" id="fast_charge"><i></i></span></label>
+      </div>
+      <div class="card" data-need="thermal_guard temp_limit">
+        <h3 data-i18n="heat"></h3>
+        <label class="row" data-need="thermal_guard"><span data-i18n="thermal_guard"></span>
+          <span class="switch"><input type="checkbox" id="thermal_guard"><i></i></span></label>
+        <label class="slide" data-need="temp_limit"><span data-i18n="temp_limit"></span><b id="v_temp_limit"></b>
+          <input type="range" id="temp_limit" min="30" max="55" step="1"></label>
+        <label class="slide" data-need="temp_resume"><span data-i18n="temp_resume"></span><b id="v_temp_resume"></b>
+          <input type="range" id="temp_resume" min="25" max="54" step="1"></label>
+      </div>
+      <div class="card" data-need="bypass_mode">
+        <h3><span data-i18n="bypass"></span><button class="info" data-info="i_bypass"></button></h3>
+        <p class="hint more" id="i_bypass" data-i18n="i_bypass" hidden></p>
+        <label class="row"><span data-i18n="bypass_row"></span>
+          <span class="switch"><input type="checkbox" id="bypass_mode"><i></i></span></label>
+      </div>
+      <div class="card" data-need="wakelock_blocker">
+        <h3><span data-i18n="wl"></span><button class="info" data-info="i_wl"></button></h3>
+        <p class="hint more" id="i_wl" data-i18n="i_wl" hidden></p>
+        <label class="row" data-need="wakelock_blocker"><span data-i18n="enabled"></span>
+          <span class="switch"><input type="checkbox" id="wakelock_blocker"><i></i></span></label>
+        <p class="hint" data-i18n="wl_top"></p>
+        <div id="wl_list"></div>
+      </div>
+    </div>
+
+    <!-- DISPLAY -->
+    <div class="tab" id="tab-display">
+      <div class="card">
+        <h3><span data-i18n="refresh"></span><button class="info" data-info="i_refresh"></button></h3>
+        <label class="row"><span data-i18n="at_boot"></span><select id="refresh_rate"></select></label>
+        <p class="hint" id="oc_hint"></p>
+        <p class="hint more" id="i_refresh" data-i18n="i_refresh" hidden></p>
+      </div>
+      <div class="card" data-need="color_red color_mode">
+        <h3 data-i18n="color"></h3>
+        <label class="row" data-need="color_mode"><span data-i18n="vivid"></span>
+          <span class="switch"><input type="checkbox" id="color_mode"><i></i></span></label>
+        <label class="slide"><span data-i18n="red"></span><b id="v_color_red"></b>
+          <input type="range" id="color_red" min="0" max="256" step="1"></label>
+        <label class="slide"><span data-i18n="green"></span><b id="v_color_green"></b>
+          <input type="range" id="color_green" min="0" max="256" step="1"></label>
+        <label class="slide"><span data-i18n="blue"></span><b id="v_color_blue"></b>
+          <input type="range" id="color_blue" min="0" max="256" step="1"></label>
+        <label class="slide"><span data-i18n="saturation"></span><b id="v_color_saturation"></b>
+          <input type="range" id="color_saturation" min="0" max="200" step="1"></label>
+        <label class="slide"><span data-i18n="hue"></span><b id="v_color_hue"></b>
+          <input type="range" id="color_hue" min="-180" max="180" step="1"></label>
+        <button class="btn small" id="color_reset" data-i18n="color_reset"></button>
+        <p class="hint" data-i18n="color_hint"></p>
+      </div>
+    </div>
+
+    <!-- OTHER -->
+    <div class="tab" id="tab-other">
+      <div class="card" data-need="touch_sensitivity dt2w">
+        <h3 data-i18n="touch"></h3>
+        <div class="field" data-need="touch_sensitivity"><span data-i18n="sensitivity"></span>
+          <div class="seg" id="touch_sensitivity">
+            <button data-v="0" data-i18n="s_normal"></button>
+            <button data-v="1" data-i18n="s_high"></button>
+            <button data-v="2" data-i18n="s_max"></button>
+          </div></div>
+        <label class="row" data-need="dt2w"><span data-i18n="dt2w"></span>
+          <span class="switch"><input type="checkbox" id="dt2w"><i></i></span></label>
+      </div>
+      <div class="card" data-need="vibrator_strength">
+        <h3 data-i18n="vibration"></h3>
+        <label class="slide" data-need="vibrator_strength"><span data-i18n="strength"></span><b id="v_vibrator_strength"></b>
+          <input type="range" id="vibrator_strength" min="0" max="4" step="1"></label>
+        <p class="hint" data-i18n="vib_hint"></p>
+      </div>
+      <div class="card" data-need="headphone_gain mic_gain">
+        <h3 data-i18n="gain"></h3>
+        <label class="slide" data-need="headphone_gain"><span data-i18n="headphones"></span><b id="v_headphone_gain"></b>
+          <input type="range" id="headphone_gain" min="0" max="8" step="1"></label>
+        <label class="slide" data-need="mic_gain"><span data-i18n="microphone"></span><b id="v_mic_gain"></b>
+          <input type="range" id="mic_gain" min="0" max="4" step="1"></label>
+        <p class="hint" data-i18n="gain_hint"></p>
+      </div>
+      <div class="card" data-need="torch">
+        <h3 data-i18n="torch"></h3>
+        <div class="seg" id="torch">
+          <button data-v="0" data-i18n="off"></button>
+          <button data-v="1" data-i18n="t_low"></button>
+          <button data-v="128" data-i18n="t_mid"></button>
+          <button data-v="255" data-i18n="t_high"></button>
+        </div>
+        <p class="hint" data-i18n="torch_hint"></p>
+      </div>
+      <div class="card" data-need="tcp_congestion swappiness io_scheduler">
+        <h3><span data-i18n="system"></span><button class="info" data-info="i_system"></button></h3>
+        <p class="hint more" id="i_system" data-i18n="i_system" hidden></p>
+        <label class="row" data-need="tcp_congestion"><span data-i18n="tcp"></span><select id="tcp_congestion"></select></label>
+        <label class="row" data-need="io_scheduler"><span data-i18n="io"></span><select id="io_scheduler"></select></label>
+        <label class="slide" data-need="swappiness"><span data-i18n="swappiness"></span><b id="v_swappiness"></b>
+          <input type="range" id="swappiness" min="0" max="200" step="5"></label>
+      </div>
+    </div>
+
+    <button class="btn center" id="reset_all" data-i18n="reset"></button>
+  </section>
+
+  <!-- ABOUT -->
+  <section class="view" id="view-about" hidden>
+    <h2 class="lead"><b data-i18n="lead_about_a"></b> <span data-i18n="lead_about_b"></span></h2>
+    <div class="card">
+      <p class="hint first" data-i18n="about"></p>
+      <dl class="list">
+        <div><dt data-i18n="module"></dt><dd id="a_mod">–</dd></div>
+        <div><dt>Kernel</dt><dd id="a_kernel">–</dd></div>
+        <div><dt data-i18n="saved_in"></dt><dd>/data/adb/begonia_tweaks.conf</dd></div>
+      </dl>
     </div>
     <div class="card">
-      <h2>Ajuste fino</h2>
-      <div class="slider" data-need="charge_limit">
-        <div class="top"><label>Cargar hasta</label><span class="val" id="v_charge_limit"></span></div>
-        <input type="range" id="charge_limit" min="50" max="100" step="1">
-      </div>
-      <div class="slider" data-need="charge_resume">
-        <div class="top"><label>Volver a cargar al bajar a<small>0 = límite − 5 %</small></label><span class="val" id="v_charge_resume"></span></div>
-        <input type="range" id="charge_resume" min="0" max="99" step="1">
-      </div>
-      <div class="slider" data-need="charge_watt">
-        <div class="top"><label>Potencia máxima</label><span class="val" id="v_charge_watt"></span></div>
-        <input type="range" id="charge_watt" min="5" max="18" step="1">
-      </div>
-      <div class="row" data-need="thermal_guard">
-        <label>Parar si se calienta<small>Guardia térmica extra</small></label>
-        <label class="switch"><input type="checkbox" id="thermal_guard"><span></span></label>
-      </div>
-      <div class="slider" data-need="temp_limit">
-        <div class="top"><label>Temperatura de corte</label><span class="val" id="v_temp_limit"></span></div>
-        <input type="range" id="temp_limit" min="30" max="55" step="1">
-      </div>
-      <div class="slider" data-need="temp_resume">
-        <div class="top"><label>Seguir cargando al bajar a<small>0 = corte − 2 °C</small></label><span class="val" id="v_temp_resume"></span></div>
-        <input type="range" id="temp_resume" min="0" max="54" step="1">
-      </div>
-      <div class="row" data-need="bypass_mode">
-        <label>Bypass<small>No carga la batería: el móvil funciona del cargador (para jugar enchufado)</small></label>
-        <label class="switch"><input type="checkbox" id="bypass_mode"><span></span></label>
-      </div>
+      <h3 data-i18n="bootlog"></h3>
+      <p class="hint first" data-i18n="bootlog_hint"></p>
+      <pre id="a_log">–</pre>
     </div>
-  </section>
-
-  <!-- PANTALLA -->
-  <section id="pantalla">
-    <div class="card">
-      <h2>Frecuencia de refresco <span class="badge" id="oc_badge"></span></h2>
-      <div class="row">
-        <label>Al arrancar<small>Se aplica al reiniciar. Si un arranque falla, vuelve sola a 60 Hz.</small></label>
-        <select id="refresh_rate"></select>
-      </div>
-      <p class="hint" id="oc_hint"></p>
-    </div>
-    <div class="card" data-need="color_red">
-      <h2>Color</h2>
-      <div class="slider">
-        <div class="top"><label>Rojo</label><span class="val" id="v_color_red"></span></div>
-        <input type="range" id="color_red" min="0" max="256" step="1">
-      </div>
-      <div class="slider">
-        <div class="top"><label>Verde</label><span class="val" id="v_color_green"></span></div>
-        <input type="range" id="color_green" min="0" max="256" step="1">
-      </div>
-      <div class="slider">
-        <div class="top"><label>Azul</label><span class="val" id="v_color_blue"></span></div>
-        <input type="range" id="color_blue" min="0" max="256" step="1">
-      </div>
-      <div class="slider">
-        <div class="top"><label>Saturación</label><span class="val" id="v_color_saturation"></span></div>
-        <input type="range" id="color_saturation" min="0" max="200" step="1">
-      </div>
-      <div class="slider">
-        <div class="top"><label>Tono</label><span class="val" id="v_color_hue"></span></div>
-        <input type="range" id="color_hue" min="-180" max="180" step="1">
-      </div>
-      <div class="btns"><button class="btn" id="color_reset">Restablecer color</button></div>
-      <p class="hint">Funciona junto con la luz nocturna de Android.</p>
-    </div>
-  </section>
-
-  <!-- RENDIMIENTO -->
-  <section id="rendimiento">
-    <div class="card" data-need="kprofiles_mode">
-      <h2>Kprofiles</h2>
-      <div class="seg" id="kp">
-        <button data-v="0">Off</button>
-        <button data-v="1">Batería</button>
-        <button data-v="2">Equilibrado</button>
-        <button data-v="3">Rendimiento</button>
-      </div>
-      <p class="hint">Con la pantalla apagada pasa solo a Batería.</p>
-    </div>
-    <div class="card" data-need="cpu_saver">
-      <h2>Tope de CPU en modo batería</h2>
-      <div class="row">
-        <label>Activado<small>Limita los núcleos cuando Kprofiles está en Batería</small></label>
-        <label class="switch"><input type="checkbox" id="cpu_saver"><span></span></label>
-      </div>
-      <div class="row">
-        <label>Núcleos pequeños (A55)</label>
-        <select id="cpu_saver_little_max"></select>
-      </div>
-      <div class="row">
-        <label>Núcleos grandes (A76)</label>
-        <select id="cpu_saver_big_max"></select>
-      </div>
-    </div>
-  </section>
-
-  <!-- GPU -->
-  <section id="gpu">
-    <div class="card" data-need="gpu_min_clock">
-      <h2>Límites</h2>
-      <div class="row"><label>Mínimo</label><select id="gpu_min_clock"></select></div>
-      <div class="row"><label>Máximo</label><select id="gpu_max_clock"></select></div>
-    </div>
-    <div class="card" data-need="gpu_touch_boost">
-      <h2>Boost al tocar</h2>
-      <div class="row">
-        <label>Activado</label>
-        <label class="switch"><input type="checkbox" id="gpu_touch_boost"><span></span></label>
-      </div>
-      <div class="row"><label>Frecuencia</label><select id="gpu_touch_boost_freq"></select></div>
-      <div class="slider">
-        <div class="top"><label>Duración</label><span class="val" id="v_gpu_touch_boost_ms"></span></div>
-        <input type="range" id="gpu_touch_boost_ms" min="50" max="1000" step="10">
-      </div>
-    </div>
-    <div class="card" data-need="gpu_kprofiles_link">
-      <h2>Con Kprofiles</h2>
-      <div class="row">
-        <label>Seguir a Kprofiles</label>
-        <label class="switch"><input type="checkbox" id="gpu_kprofiles_link"><span></span></label>
-      </div>
-      <div class="row"><label>Tope en Batería</label><select id="gpu_kprofiles_battery_max"></select></div>
-      <div class="row"><label>Mínimo en Rendimiento</label><select id="gpu_kprofiles_performance_min"></select></div>
-    </div>
-  </section>
-
-  <!-- AUDIO -->
-  <section id="audio">
-    <div class="card" data-need="headphone_gain">
-      <h2>Ganancia extra</h2>
-      <div class="slider">
-        <div class="top"><label>Auriculares</label><span class="val" id="v_headphone_gain"></span></div>
-        <input type="range" id="headphone_gain" min="0" max="8" step="1">
-      </div>
-      <div class="slider" data-need="mic_gain">
-        <div class="top"><label>Micrófono</label><span class="val" id="v_mic_gain"></span></div>
-        <input type="range" id="mic_gain" min="0" max="4" step="1">
-      </div>
-      <p class="hint">Si se oye distorsionado, baja a 0.</p>
-    </div>
-    <div class="card">
-      <h2>Configuración guardada</h2>
-      <p class="hint" style="margin-top:0">Todo vive en /data/adb/begonia_tweaks.conf.</p>
-      <div class="btns"><button class="btn danger" id="reset_all">Volver a fábrica</button></div>
-    </div>
+    <p class="credit" data-i18n="credit"></p>
   </section>
 </main>
 
-<div id="toast"></div>
+<nav class="dock" id="dock">
+  <button data-view="stats"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span data-i18n="nav_stats"></span></button>
+  <button data-view="settings" class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h9M18 7h3M3 17h3M12 17h9"/><circle cx="15" cy="7" r="3"/><circle cx="9" cy="17" r="3"/></svg><span data-i18n="nav_settings"></span></button>
+  <button data-view="about"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.2v.1"/></svg><span data-i18n="nav_about"></span></button>
+</nav>
 
-<script>
-(function () {
-  "use strict";
-  var MOD = "/data/adb/modules/begonia_tweaks";
-  var T = "sh " + MOD + "/tweaks.sh";
-  var state = {};
-  var cbId = 0;
+<dialog id="ask">
+  <p id="ask_text"></p>
+  <div class="seg"><button id="ask_no" data-i18n="cancel"></button><button id="ask_yes" class="on"></button></div>
+</dialog>
+<div id="toast" role="status"></div>
 
-  function $(id) { return document.getElementById(id); }
-
-  function exec(cmd) {
-    return new Promise(function (resolve) {
-      if (typeof ksu === "undefined" || !ksu.exec) {
-        resolve({ errno: 1, stdout: "", stderr: "no bridge" });
-        return;
-      }
-      var name = "bt_cb_" + (++cbId) + "_" + Date.now();
-      window[name] = function (errno, stdout, stderr) {
-        delete window[name];
-        resolve({ errno: errno, stdout: stdout || "", stderr: stderr || "" });
-      };
-      ksu.exec(cmd, "{}", name);
-    });
-  }
-
-  var toastTimer;
-  function toast(msg) {
-    var t = $("toast");
-    t.textContent = msg;
-    t.classList.add("show");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.classList.remove("show"); }, 2600);
-  }
-
-  function safe(v) { return /^-?[A-Za-z0-9]*$/.test(String(v)); }
-
-  function set(key, value) {
-    if (!/^[a-z_]+$/.test(key) || !safe(value)) {
-      toast("Valor no válido");
-      return Promise.resolve();
-    }
-    return exec(T + " set " + key + " " + value).then(function (r) {
-      var out = (r.stdout || r.stderr).trim().split("\n").pop() || "";
-      if (out.indexOf("OK") === 0) {
-        toast(out.replace(/^OK\s+/, "✓ "));
-      } else {
-        toast(out || "Error");
-      }
-      return load();
-    });
-  }
-
-  /* ---------- formatting ---------- */
-  function unitFor(id, v) {
-    switch (id) {
-      case "charge_limit": return v >= 100 ? "sin límite" : v + " %";
-      case "charge_resume": return v == 0 ? "auto" : v + " %";
-      case "charge_watt": return v + " W";
-      case "temp_limit": return v + " °C";
-      case "temp_resume": return v == 0 ? "auto" : v + " °C";
-      case "color_saturation": return v + " %";
-      case "color_hue": return (v > 0 ? "+" : "") + v + "°";
-      case "gpu_touch_boost_ms": return v + " ms";
-      case "headphone_gain": return "+" + v + " dB";
-      case "mic_gain": return "+" + (v * 6) + " dB";
-      default: return String(v);
-    }
-  }
-
-  /* ---------- sliders, switches, selects ---------- */
-  function bindSlider(id) {
-    var el = $(id), lab = $("v_" + id);
-    el.addEventListener("input", function () { lab.textContent = unitFor(id, el.value); });
-    el.addEventListener("change", function () {
-      var v = parseInt(el.value, 10);
-      /* These accept 0 (automatic) or a value from a minimum up. */
-      if (id === "charge_resume" && v > 0 && v < 20) v = 0;
-      if (id === "temp_resume" && v > 0 && v < 25) v = 0;
-      el.value = v;
-      lab.textContent = unitFor(id, v);
-      set(id, v);
-    });
-  }
-  function bindSwitch(id) {
-    $(id).addEventListener("change", function () { set(id, this.checked ? 1 : 0); });
-  }
-  function bindSelect(id) {
-    $(id).addEventListener("change", function () { set(id, this.value); });
-  }
-  function bindSeg(id, key) {
-    $(id).addEventListener("click", function (e) {
-      var b = e.target.closest("button");
-      if (b) set(key, b.dataset.v);
-    });
-  }
-
-  function fillSelect(id, values, current, opts) {
-    var el = $(id);
-    var html = "";
-    if (opts && opts.none) html += '<option value="0">' + opts.none + "</option>";
-    values.forEach(function (v) {
-      html += '<option value="' + v + '">' + v + " MHz</option>";
-    });
-    el.innerHTML = html;
-    var cur = String(current);
-    if (values.indexOf(cur) < 0 && cur !== "0" && cur !== "") {
-      var o = document.createElement("option");
-      o.value = cur; o.textContent = cur + " MHz";
-      el.appendChild(o);
-    }
-    el.value = cur;
-  }
-
-  function mhzList(khzString) {
-    var seen = {}, out = [];
-    (khzString || "").trim().split(/\s+/).forEach(function (k) {
-      var n = parseInt(k, 10);
-      if (!n) return;
-      var m = String(Math.round(n / 1000));
-      if (!seen[m]) { seen[m] = 1; out.push(m); }
-    });
-    return out.sort(function (a, b) { return b - a; });
-  }
-
-  /* ---------- load ---------- */
-  function parse(text) {
-    var o = {};
-    text.split("\n").forEach(function (line) {
-      var i = line.indexOf("=");
-      if (i > 0) o[line.slice(0, i)] = line.slice(i + 1).trim();
-    });
-    return o;
-  }
-
-  function setSlider(id) {
-    var v = state[id];
-    var el = $(id);
-    if (!el || v === undefined || v === "__none__") return;
-    el.value = v;
-    $("v_" + id).textContent = unitFor(id, el.value);
-  }
-
-  function markMissing() {
-    document.querySelectorAll("[data-need]").forEach(function (el) {
-      var k = el.dataset.need;
-      el.classList.toggle("missing", state[k] === "__none__" || state[k] === undefined);
-    });
-  }
-
-  function load() {
-    return exec(T + " dump").then(function (r) {
-      state = parse(r.stdout);
-      render();
-    });
-  }
-
-  function render() {
-    var s = state;
-    // Estado
-    $("s_soc").textContent = s.bat_soc ? s.bat_soc + " %" : "–";
-    $("s_temp").textContent = s.bat_temp ? s.bat_temp + " °C" : "–";
-    $("s_cur").textContent = s.bat_current ? s.bat_current + " mA" : "–";
-    $("s_volt").textContent = s.bat_voltage ? s.bat_voltage + " mV" : "–";
-    $("s_health").textContent = s.bat_health && s.bat_health !== "unknown" ? s.bat_health + " %" : "–";
-    $("s_cycles").textContent = s.bat_cycles || "–";
-    $("s_chg").textContent = (s.chg_status || "–") +
-      (s.bat_full && s.bat_full !== "unknown" ? " · capacidad real " + s.bat_full + " mAh" : "");
-    $("s_hz").textContent = s.vsync ? Math.round(parseFloat(s.vsync)) + " Hz" : "–";
-    $("s_kp").textContent = ["Off", "Batería", "Equil.", "Rend."][parseInt(s.kprofiles_mode, 10)] || "–";
-    $("s_gpu").textContent = s.gpu_clock ? s.gpu_clock + " MHz" : "–";
-
-    // Carga
-    document.querySelectorAll("#profile button").forEach(function (b) {
-      var map = { salud: "health", normal: "normal", rapida: "fast" };
-      b.classList.toggle("on", s.charge_profile === map[b.dataset.v]);
-    });
-    $("profile_custom").textContent = s.charge_profile === "custom" ? "Ahora: personalizado." : "";
-    ["charge_limit", "charge_resume", "charge_watt", "temp_limit", "temp_resume",
-     "color_red", "color_green", "color_blue", "color_saturation", "color_hue",
-     "gpu_touch_boost_ms", "headphone_gain", "mic_gain"].forEach(setSlider);
-    ["thermal_guard", "bypass_mode", "cpu_saver", "gpu_touch_boost",
-     "gpu_kprofiles_link"].forEach(function (id) {
-      if (s[id] !== undefined && s[id] !== "__none__") $(id).checked = s[id] === "1";
-    });
-
-    // Pantalla
-    var cur = parseInt(s.refresh_saved || "60", 10) || 60;
-    var opts = "";
-    for (var hz = 60; hz <= 70; hz++) opts += '<option value="' + hz + '">' + hz + " Hz</option>";
-    $("refresh_rate").innerHTML = opts;
-    $("refresh_rate").value = String(cur);
-    var mod = s.display_oc_module === "1";
-    $("oc_badge").textContent = s.vsync ? "ahora " + Math.round(parseFloat(s.vsync)) + " Hz" : "";
-    $("oc_badge").className = "badge " + (mod ? "ok" : "warn");
-    $("oc_hint").textContent = mod
-      ? "Necesita el módulo Display OC (instalado)."
-      : "Falta el módulo Display OC: instálalo para que se aplique al arrancar.";
-
-    // Rendimiento
-    document.querySelectorAll("#kp button").forEach(function (b) {
-      b.classList.toggle("on", b.dataset.v === s.kprofiles_mode);
-    });
-    var little = mhzList(s.cpufreq_policy0);
-    var big = mhzList(s.cpufreq_policy6);
-    if (s.cpu_saver_little_max !== "__none__")
-      fillSelect("cpu_saver_little_max", little, s.cpu_saver_little_max, { none: "Sin tope" });
-    if (s.cpu_saver_big_max !== "__none__")
-      fillSelect("cpu_saver_big_max", big, s.cpu_saver_big_max, { none: "Sin tope" });
-
-    // GPU
-    var g = (s.gpu_freq_table || "").trim().split(/\s+/).filter(Boolean);
-    if (s.gpu_min_clock !== "__none__") {
-      var lowest = g[g.length - 1];
-      /* Show what the user chose; the nodes report the combined limit. */
-      var minCur = s.saved_gpu_min_clock || "0";
-      fillSelect("gpu_min_clock", g.slice(0, -1), minCur === lowest ? "0" : minCur, { none: "Sin mínimo" });
-      var maxCur = s.saved_gpu_max_clock || "0";
-      fillSelect("gpu_max_clock", g.slice(1), maxCur === g[0] ? "0" : maxCur, { none: "Sin tope" });
-      fillSelect("gpu_touch_boost_freq", g, s.gpu_touch_boost_freq);
-      fillSelect("gpu_kprofiles_battery_max", g, s.gpu_kprofiles_battery_max, { none: "Sin tope" });
-      fillSelect("gpu_kprofiles_performance_min", g, s.gpu_kprofiles_performance_min, { none: "Sin mínimo" });
-    }
-
-    markMissing();
-  }
-
-  function loadMonitor() {
-    return exec("cat /sys/kernel/battery_monitor/status 2>/dev/null").then(function (r) {
-      var t = r.stdout.trim();
-      $("s_mon").textContent = t ? t
-        .replace("since unplug:", "Desde que desenchufaste:")
-        .replace("screen on: ", "Pantalla encendida:")
-        .replace("screen off:", "Pantalla apagada:")
-        .replace("deep sleep since boot:", "Deep sleep desde el arranque:")
-        .replace("charger connected: counting starts when unplugged",
-                 "Enchufado: empieza a contar al desenchufar")
-        .replace("starting", "Arrancando…")
-        : "No disponible (kernel sin el parche 0039)";
-    });
-  }
-
-  /* ---------- wiring ---------- */
-  document.getElementById("tabs").addEventListener("click", function (e) {
-    var b = e.target.closest("button");
-    if (!b) return;
-    document.querySelectorAll("#tabs button").forEach(function (x) { x.classList.toggle("on", x === b); });
-    document.querySelectorAll("main section").forEach(function (sec) {
-      sec.classList.toggle("on", sec.id === b.dataset.tab);
-    });
-    window.scrollTo(0, 0);
-  });
-
-  ["charge_limit", "charge_resume", "charge_watt", "temp_limit", "temp_resume",
-   "color_red", "color_green", "color_blue", "color_saturation", "color_hue",
-   "gpu_touch_boost_ms", "headphone_gain", "mic_gain"].forEach(bindSlider);
-  ["thermal_guard", "bypass_mode", "cpu_saver", "gpu_touch_boost",
-   "gpu_kprofiles_link"].forEach(bindSwitch);
-  ["refresh_rate", "cpu_saver_little_max", "cpu_saver_big_max", "gpu_min_clock",
-   "gpu_max_clock", "gpu_touch_boost_freq", "gpu_kprofiles_battery_max",
-   "gpu_kprofiles_performance_min"].forEach(bindSelect);
-  bindSeg("profile", "charge_profile");
-  bindSeg("kp", "kprofiles_mode");
-
-  $("color_reset").addEventListener("click", function () {
-    var keys = [["color_red", 256], ["color_green", 256], ["color_blue", 256],
-                ["color_saturation", 100], ["color_hue", 0]];
-    var cmd = keys.map(function (k) { return T + " set " + k[0] + " " + k[1]; }).join("; ");
-    exec(cmd).then(function () { toast("✓ Color restablecido"); load(); });
-  });
-  $("mon_reset").addEventListener("click", function () {
-    exec("echo 1 > /sys/kernel/battery_monitor/reset").then(function () {
-      toast("✓ Contador a cero"); loadMonitor();
-    });
-  });
-  $("reset_all").addEventListener("click", function () {
-    if (!confirm("¿Vaciar la configuración guardada? Se vuelve a fábrica al reiniciar.")) return;
-    exec(T + " reset").then(function (r) { toast(r.stdout.trim().replace(/^OK\s+/, "✓ ")); load(); });
-  });
-
-  if (typeof ksu === "undefined") {
-    $("nobridge").style.display = "block";
-    return;
-  }
-  load();
-  loadMonitor();
-  setInterval(function () {
-    if (document.hidden) return;
-    exec(T + " dump").then(function (r) {
-      var fresh = parse(r.stdout);
-      ["bat_soc", "bat_temp", "bat_current", "bat_voltage", "chg_status",
-       "gpu_clock", "vsync", "kprofiles_mode"].forEach(function (k) { state[k] = fresh[k]; });
-      $("s_soc").textContent = state.bat_soc ? state.bat_soc + " %" : "–";
-      $("s_temp").textContent = state.bat_temp ? state.bat_temp + " °C" : "–";
-      $("s_cur").textContent = state.bat_current ? state.bat_current + " mA" : "–";
-      $("s_volt").textContent = state.bat_voltage ? state.bat_voltage + " mV" : "–";
-      $("s_gpu").textContent = state.gpu_clock ? state.gpu_clock + " MHz" : "–";
-    });
-    loadMonitor();
-  }, 5000);
-})();
-</script>
+<script src="lang.js"></script>
+<script src="app.js"></script>
 </body>
 </html>
