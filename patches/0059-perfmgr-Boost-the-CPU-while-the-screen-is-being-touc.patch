@@ -1,0 +1,350 @@
+From 94855f310eae5470977f2cebf9014193e8505c01 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 15:55:36 +0000
+Subject: [PATCH 59/64] perfmgr: Boost the CPU while the screen is being
+ touched
+
+The 4.14 kernel keeps both clusters above a minimum and clamps the
+utilization of the app on screen from the first touch until a moment
+after the last one. This kernel only had the hints of the power service,
+which let go 120 ms after the touch, so most of a gesture such as pulling
+down the notifications ran without them.
+
+Same speeds as in 4.14 (A55 1.5 GHz, A76 1.53 GHz, 60% for top-app), held
+for 300 ms after the last event. No boost in the battery mode of
+Kprofiles. Adjustable in /sys/module/touch_boost/parameters.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/misc/mediatek/performance/Makefile    |   2 +-
+ .../misc/mediatek/performance/gaming_mode.c   |   2 +-
+ .../mediatek/performance/include/boost_ctrl.h |   1 +
+ .../misc/mediatek/performance/legacy_hints.c  |  35 ++-
+ .../misc/mediatek/performance/touch_boost.c   | 208 ++++++++++++++++++
+ 5 files changed, 235 insertions(+), 13 deletions(-)
+ create mode 100644 drivers/misc/mediatek/performance/touch_boost.c
+
+diff --git a/drivers/misc/mediatek/performance/Makefile b/drivers/misc/mediatek/performance/Makefile
+index 320def14b..a99a52776 100644
+--- a/drivers/misc/mediatek/performance/Makefile
++++ b/drivers/misc/mediatek/performance/Makefile
+@@ -22,7 +22,7 @@ endif
+ obj-y += perfmgr_main.o
+ obj-y += gaming_mode.o
+ obj-y += gaming_mode_compat.o
+-obj-$(CONFIG_UCLAMP_SCHEDTUNE) += legacy_hints.o
++obj-$(CONFIG_UCLAMP_SCHEDTUNE) += legacy_hints.o touch_boost.o
+ obj-y += base/
+ 
+ #ifeq (,$(findstring mt8,$(CONFIG_MTK_PLATFORM)))
+diff --git a/drivers/misc/mediatek/performance/gaming_mode.c b/drivers/misc/mediatek/performance/gaming_mode.c
+index d32ab6576..bcbadf3f5 100644
+--- a/drivers/misc/mediatek/performance/gaming_mode.c
++++ b/drivers/misc/mediatek/performance/gaming_mode.c
+@@ -820,7 +820,7 @@ static int gaming_mode_proc_show(struct seq_file *m, void *v)
+ 	seq_printf(m, "  - timer_hz: %d Hz (3.33 ms jiffy, display-synced)\n", HZ);
+ 	seq_printf(m, "  - io_scheduler: deadline (guaranteed UFS read latency)\n");
+ 	seq_printf(m, "  - tcp_congestion: bbr (low bufferbloat)\n");
+-	seq_printf(m, "  - hardware_touch_boost: enabled (A55@1.50GHz / A76@1.53GHz + 60%% TA uclamp)\n");
++	seq_puts(m, "  - hardware_touch_boost: see /sys/module/touch_boost/parameters\n");
+ 	seq_printf(m, "  - camera_4k_60fps: unlocked (Samsung GW1 16MP@60fps)\n");
+ 	return 0;
+ }
+diff --git a/drivers/misc/mediatek/performance/include/boost_ctrl.h b/drivers/misc/mediatek/performance/include/boost_ctrl.h
+index b25a7fa70..84c1d67b1 100644
+--- a/drivers/misc/mediatek/performance/include/boost_ctrl.h
++++ b/drivers/misc/mediatek/performance/include/boost_ctrl.h
+@@ -20,5 +20,6 @@ int get_max_clstr_cap(void);
+ 
+ /*hint nodes of the 4.14 kernel*/
+ int legacy_hints_init(struct proc_dir_entry *parent);
++int legacy_hints_set_touch(int pct);
+ 
+ #endif /* _BOOST_CTRL_H */
+diff --git a/drivers/misc/mediatek/performance/legacy_hints.c b/drivers/misc/mediatek/performance/legacy_hints.c
+index 12de2b5ca..ea9147af7 100644
+--- a/drivers/misc/mediatek/performance/legacy_hints.c
++++ b/drivers/misc/mediatek/performance/legacy_hints.c
+@@ -157,7 +157,9 @@ static struct util_hint hints[] = {
+ 	{ "perfserv_fg_boost", "foreground" },
+ 	{ "perfserv_bg_boost", "background" },
+ 	{ "perfserv_ta_boost", "top-app" },
++	{ NULL, "top-app" },			/* touch_boost.c */
+ };
++#define TOUCH_HINT	(&hints[ARRAY_SIZE(hints) - 1])
+ 
+ static DEFINE_MUTEX(hint_lock);
+ 
+@@ -175,17 +177,9 @@ static int hint_open(struct inode *inode, struct file *file)
+ 	return single_open(file, hint_show, PDE_DATA(inode));
+ }
+ 
+-static ssize_t hint_write(struct file *file, const char __user *buf,
+-			  size_t count, loff_t *pos)
++static int hint_set(struct util_hint *h, int pct)
+ {
+-	struct util_hint *h = PDE_DATA(file_inode(file));
+-	int i, pct, ret, old, max_pct = 0;
+-
+-	ret = kstrtoint_from_user(buf, count, 0, &pct);
+-	if (ret)
+-		return ret;
+-	/* the old boost took up to 3000 to mean "as fast as possible" */
+-	pct = clamp(pct, 0, 100);
++	int i, ret, old, max_pct = 0;
+ 
+ 	mutex_lock(&hint_lock);
+ 	old = h->pct;
+@@ -200,6 +194,25 @@ static ssize_t hint_write(struct file *file, const char __user *buf,
+ 		WRITE_ONCE(h->pct, old);
+ 	mutex_unlock(&hint_lock);
+ 
++	return ret;
++}
++
++int legacy_hints_set_touch(int pct)
++{
++	return hint_set(TOUCH_HINT, pct);
++}
++
++static ssize_t hint_write(struct file *file, const char __user *buf,
++			  size_t count, loff_t *pos)
++{
++	int pct, ret;
++
++	ret = kstrtoint_from_user(buf, count, 0, &pct);
++	if (ret)
++		return ret;
++	/* the old boost took up to 3000 to mean "as fast as possible" */
++	ret = hint_set(PDE_DATA(file_inode(file)), clamp(pct, 0, 100));
++
+ 	return ret ? ret : count;
+ }
+ 
+@@ -256,7 +269,7 @@ int legacy_hints_init(struct proc_dir_entry *parent)
+ 	if (!dir)
+ 		return -ENOMEM;
+ 
+-	for (i = 0; i < ARRAY_SIZE(hints); i++)
++	for (i = 0; i < ARRAY_SIZE(hints) - 1; i++)
+ 		proc_create_data(hints[i].name, 0644, dir, &hint_fops,
+ 				 &hints[i]);
+ 	proc_create("m_sched_migrate_cost_n", 0644, dir, &migrate_cost_fops);
+diff --git a/drivers/misc/mediatek/performance/touch_boost.c b/drivers/misc/mediatek/performance/touch_boost.c
+new file mode 100644
+index 000000000..714fbddbc
+--- /dev/null
++++ b/drivers/misc/mediatek/performance/touch_boost.c
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * CPU boost while the screen is being touched
++ *
++ * The 4.14 kernel of this phone keeps both clusters above a minimum and
++ * clamps the utilization of the app on screen from the first touch until a
++ * moment after the finger is lifted (performance/tchbst). It does not need
++ * anything from the system. Here only the hints of the power service were
++ * left, and that one lets go 120 ms after the touch: a gesture such as
++ * pulling down the notifications spends most of its time without them, and
++ * systems without that service in their framework get nothing at all.
++ *
++ * Same speeds as there. The boost is held a little longer so that it covers
++ * the animation that ends the gesture. The upper limits (thermal, CPU saver)
++ * always win, and there is no boost in the battery mode of Kprofiles.
++ *
++ * /sys/module/touch_boost/parameters/{enabled,little_khz,big_khz,uclamp_pct,
++ * hold_ms}; they apply from the next touch.
++ */
++#define pr_fmt(fmt) "touch_boost: " fmt
++
++#include <linux/cpufreq.h>
++#include <linux/input.h>
++#include <linux/module.h>
++#include <linux/pm_qos.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++
++#include "boost_ctrl.h"
++#include "gaming_mode.h"
++
++static bool enabled = true;
++module_param(enabled, bool, 0644);
++static unsigned int little_khz = 1500000;
++module_param(little_khz, uint, 0644);
++static unsigned int big_khz = 1530000;
++module_param(big_khz, uint, 0644);
++static unsigned int uclamp_pct = 60;
++module_param(uclamp_pct, uint, 0644);
++static unsigned int hold_ms = 300;
++module_param(hold_ms, uint, 0644);
++
++/* A touch reports many events: look at one every this long. */
++#define EVENT_INTERVAL_MS	20
++#define HOLD_MAX_MS		2000
++
++static struct {
++	const unsigned int cpu;
++	const unsigned int *khz;
++	struct freq_qos_request req;
++	bool added;
++} clusters[] = {
++	{ .cpu = 0, .khz = &little_khz },
++	{ .cpu = 6, .khz = &big_khz },
++};
++
++static struct workqueue_struct *boost_wq;	/* ordered: no lock needed */
++static bool boosted;
++static unsigned long last_event;
++
++static void set_boost(bool on)
++{
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(clusters); i++) {
++		if (!clusters[i].added)
++			continue;
++		ret = freq_qos_update_request(&clusters[i].req, on ?
++				min_t(unsigned int, READ_ONCE(*clusters[i].khz),
++				      INT_MAX) :
++				FREQ_QOS_MIN_DEFAULT_VALUE);
++		if (ret < 0)
++			pr_warn_once("CPU%u: %d\n", clusters[i].cpu, ret);
++	}
++	legacy_hints_set_touch(on ? min(READ_ONCE(uclamp_pct), 100U) : 0);
++	boosted = on;
++}
++
++static void unboost_fn(struct work_struct *work)
++{
++	if (boosted)
++		set_boost(false);
++}
++static DECLARE_DELAYED_WORK(unboost_work, unboost_fn);
++
++static void boost_fn(struct work_struct *work)
++{
++	if (!boosted)
++		set_boost(true);
++	mod_delayed_work(boost_wq, &unboost_work,
++			 msecs_to_jiffies(min(READ_ONCE(hold_ms),
++					      (unsigned int)HOLD_MAX_MS)));
++}
++static DECLARE_WORK(boost_work, boost_fn);
++
++/* Atomic context: only queue work here. */
++static void touch_event(struct input_handle *handle, unsigned int type,
++			unsigned int code, int value)
++{
++	unsigned long now = jiffies;
++
++	if (!READ_ONCE(enabled) || (type != EV_ABS && type != EV_KEY))
++		return;
++	if (time_before(now, READ_ONCE(last_event) +
++			msecs_to_jiffies(EVENT_INTERVAL_MS)))
++		return;
++	if (gaming_mode_get() < 0)
++		return;
++	WRITE_ONCE(last_event, now);
++
++	queue_work(boost_wq, &boost_work);
++}
++
++static int touch_connect(struct input_handler *handler, struct input_dev *dev,
++			 const struct input_device_id *id)
++{
++	struct input_handle *handle;
++	int ret;
++
++	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++	if (!handle)
++		return -ENOMEM;
++
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "touch_boost";
++
++	ret = input_register_handle(handle);
++	if (ret)
++		goto err_free;
++
++	ret = input_open_device(handle);
++	if (ret)
++		goto err_unregister;
++
++	return 0;
++
++err_unregister:
++	input_unregister_handle(handle);
++err_free:
++	kfree(handle);
++	return ret;
++}
++
++static void touch_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle);
++}
++
++static const struct input_device_id touch_ids[] = {
++	/* multi-touch touchscreen */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
++			 INPUT_DEVICE_ID_MATCH_ABSBIT,
++		.evbit = { BIT_MASK(EV_ABS) },
++		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
++			    BIT_MASK(ABS_MT_POSITION_X) |
++			    BIT_MASK(ABS_MT_POSITION_Y) },
++	},
++	{ },
++};
++
++static struct input_handler touch_handler = {
++	.event		= touch_event,
++	.connect	= touch_connect,
++	.disconnect	= touch_disconnect,
++	.name		= "touch_boost",
++	.id_table	= touch_ids,
++};
++
++static int __init touch_boost_init(void)
++{
++	struct cpufreq_policy *policy;
++	int i, ret;
++
++	boost_wq = alloc_ordered_workqueue("touch_boost", WQ_HIGHPRI);
++	if (!boost_wq)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(clusters); i++) {
++		policy = cpufreq_cpu_get(clusters[i].cpu);
++		if (!policy) {
++			pr_warn("no cpufreq policy for CPU%u\n",
++				clusters[i].cpu);
++			continue;
++		}
++		/* the policies of this SoC are never freed */
++		ret = freq_qos_add_request(&policy->constraints,
++					   &clusters[i].req, FREQ_QOS_MIN,
++					   FREQ_QOS_MIN_DEFAULT_VALUE);
++		cpufreq_cpu_put(policy);
++		if (ret < 0)
++			pr_warn("CPU%u: %d\n", clusters[i].cpu, ret);
++		else
++			clusters[i].added = true;
++	}
++
++	ret = input_register_handler(&touch_handler);
++	if (ret) {
++		pr_err("input handler: %d\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++late_initcall_sync(touch_boost_init);
+-- 
+2.43.0
+

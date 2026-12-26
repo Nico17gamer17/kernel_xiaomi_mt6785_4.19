@@ -1,0 +1,158 @@
+From daea57f1117dbba04852324dec8bf58140c9baba Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 16:05:31 +0000
+Subject: [PATCH 62/64] mm: Add process_mrelease()
+
+lmkd kills an app to get memory for another one, but the memory comes back
+only when the threads of the killed app get to run and exit. With this call
+lmkd frees it at once from a thread of its own ("reaping"). It is what
+Android does since 12 when the kernel can.
+
+Port of 884a7e5964e0 ("mm: introduce process_mrelease system call"). In
+this kernel it holds mm_users, as exit_mmap() does not take mmap_sem to
+free the page tables.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ include/linux/syscalls.h          |  1 +
+ include/uapi/asm-generic/unistd.h |  4 +-
+ kernel/sys_ni.c                   |  1 +
+ mm/oom_kill.c                     | 76 +++++++++++++++++++++++++++++++
+ 4 files changed, 81 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index b0930c5f9..eb8427bf7 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -810,6 +810,7 @@ asmlinkage long sys_munlockall(void);
+ asmlinkage long sys_mincore(unsigned long start, size_t len,
+ 				unsigned char __user * vec);
+ asmlinkage long sys_madvise(unsigned long start, size_t len, int behavior);
++asmlinkage long sys_process_mrelease(int pidfd, unsigned int flags);
+ asmlinkage long sys_process_madvise(int pidfd, const struct iovec __user *vec,
+ 			size_t vlen, int behavior, unsigned int flags);
+ asmlinkage long sys_remap_file_pages(unsigned long start, unsigned long size,
+diff --git a/include/uapi/asm-generic/unistd.h b/include/uapi/asm-generic/unistd.h
+index dab6a32e0..69f1f87b9 100644
+--- a/include/uapi/asm-generic/unistd.h
++++ b/include/uapi/asm-generic/unistd.h
+@@ -748,9 +748,11 @@ __SYSCALL(__NR_close_range, sys_close_range)
+ __SYSCALL(__NR_process_madvise, sys_process_madvise)
+ #define __NR_epoll_pwait2 441
+ __SC_COMP(__NR_epoll_pwait2, sys_epoll_pwait2, compat_sys_epoll_pwait2)
++#define __NR_process_mrelease 448
++__SYSCALL(__NR_process_mrelease, sys_process_mrelease)
+ 
+ #undef __NR_syscalls
+-#define __NR_syscalls 442
++#define __NR_syscalls 449
+ 
+ /*
+  * 32 bit systems traditionally used different
+diff --git a/kernel/sys_ni.c b/kernel/sys_ni.c
+index 7c5026f58..6c9232d25 100644
+--- a/kernel/sys_ni.c
++++ b/kernel/sys_ni.c
+@@ -273,6 +273,7 @@ COND_SYSCALL(munlockall);
+ COND_SYSCALL(mincore);
+ COND_SYSCALL(madvise);
+ COND_SYSCALL(process_madvise);
++COND_SYSCALL(process_mrelease);
+ COND_SYSCALL(remap_file_pages);
+ COND_SYSCALL(mbind);
+ COND_SYSCALL_COMPAT(mbind);
+diff --git a/mm/oom_kill.c b/mm/oom_kill.c
+index 499f61810..8918fba64 100644
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -36,6 +36,7 @@
+ #include <linux/security.h>
+ #include <linux/ptrace.h>
+ #include <linux/freezer.h>
++#include <linux/syscalls.h>
+ #include <linux/ftrace.h>
+ #include <linux/ratelimit.h>
+ #include <linux/kthread.h>
+@@ -1160,3 +1161,78 @@ void pagefault_out_of_memory(void)
+ 	if (__ratelimit(&pfoom_rs))
+ 		pr_warn("Huh VM_FAULT_OOM leaked out to the #PF handler. Retrying PF\n");
+ }
++
++/*
++ * Free the memory of a process that was already told to die, from the
++ * context of the caller. A dying process does it by itself, but only when its
++ * threads get to run, and these are in the background.
++ */
++SYSCALL_DEFINE2(process_mrelease, int, pidfd, unsigned int, flags)
++{
++#ifdef CONFIG_MMU
++	struct mm_struct *mm = NULL;
++	struct task_struct *task;
++	struct task_struct *p;
++	unsigned int f_flags;
++	struct pid *pid;
++	long ret = 0;
++
++	if (flags)
++		return -EINVAL;
++
++	pid = pidfd_get_pid(pidfd, &f_flags);
++	if (IS_ERR(pid))
++		return PTR_ERR(pid);
++
++	task = get_pid_task(pid, PIDTYPE_TGID);
++	if (!task) {
++		ret = -ESRCH;
++		goto put_pid;
++	}
++
++	/*
++	 * Make sure to choose a thread which still has a reference to mm
++	 * during the group exit
++	 */
++	p = find_lock_task_mm(task);
++	if (!p) {
++		ret = -ESRCH;
++		goto put_task;
++	}
++
++	/*
++	 * Hold mm_users and not only mm_count: exit_mmap() of this kernel frees
++	 * the page tables without mmap_sem, so it must not start before this
++	 * is done. mmput() runs it here if the process was gone by then.
++	 */
++	if (task_will_free_mem(p)) {
++		mm = p->mm;
++		mmget(mm);
++	} else if (!test_bit(MMF_OOM_SKIP, &p->mm->flags)) {
++		/* Error only if the work has not been done already */
++		ret = -EINVAL;
++	}
++	task_unlock(p);
++
++	if (!mm)
++		goto put_task;
++
++	if (mmap_read_lock_killable(mm)) {
++		ret = -EINTR;
++		goto put_mm;
++	}
++	if (!test_bit(MMF_OOM_SKIP, &mm->flags) && !__oom_reap_task_mm(mm))
++		ret = -EAGAIN;
++	mmap_read_unlock(mm);
++
++put_mm:
++	mmput(mm);
++put_task:
++	put_task_struct(task);
++put_pid:
++	put_pid(pid);
++	return ret;
++#else
++	return -ENOSYS;
++#endif /* CONFIG_MMU */
++}
+-- 
+2.43.0
+

@@ -164,9 +164,9 @@ otro) y cambia esas llamadas por `gpio_direction_output()`, que sí lo recupera.
 **El parche 0057 compila, pero aún no se ha probado en un teléfono.**
 
 Con el bootloader original de Xiaomi hace falta además que la imagen `boot`
-lleve dentro una copia del `dtbo` del teléfono (el instalador normal aún no la
-pone): ese bootloader rechaza un `dtbo` sin firmar de Xiaomi y le da al kernel
-el árbol de dispositivos de 4.14.
+lleve dentro una copia del `dtbo` del teléfono (el instalador la pone desde los
+parches 0059-0064): ese bootloader rechaza un `dtbo` sin firmar de Xiaomi y le
+da al kernel el árbol de dispositivos de 4.14. La partición `dtbo` solo se lee.
 
 ## One UI 9 port v24 (Android 17)
 
@@ -198,6 +198,40 @@ El instalador de esa ROM escribe además el preloader, `lk`, la TEE, el módem,
 Al empaquetar: el bootloader usa el árbol de dispositivos de la cabecera de
 `boot`, que sale del archivo `dtb` del zip y no del que va pegado a la imagen. Hay
 que cambiar los dos.
+
+## Supreme Kernel (parches 0059-0064)
+
+Desde aquí el kernel se llama **Supreme** (`4.19.325-cip137-st21-Supreme+`) y
+hay un solo zip para AOSP y ports. Lo exclusivo de One UI va en la rama
+`claude/supreme-oneui`. **Compilado y revisado, pero aún sin probar en un
+teléfono.**
+
+- **0059, refuerzo al tocar.** El 4.14 mantiene un mínimo de CPU mientras se
+  toca la pantalla. Este kernel solo tenía los avisos del servicio de energía,
+  que sueltan a los 120 ms, así que abrir el panel de notificaciones iba casi
+  entero sin refuerzo. Ahora: A55 a 1,5 GHz, A76 a 1,53 GHz y `uclamp` del 60 %
+  para la app en pantalla, hasta 300 ms después del último toque. En el modo
+  batería de Kprofiles no actúa. Se ajusta en
+  `/sys/module/touch_boost/parameters/` (`enabled`, `little_khz`, `big_khz`,
+  `uclamp_pct`, `hold_ms`).
+- **0060, `process_madvise()`.** Es la llamada con la que Android comprime en
+  zram la memoria de las apps en segundo plano. Sin ella fallaba siempre.
+- **0061, reclamar memoria sin esperar bloqueos.** `kswapd` ya no espera a los
+  bloqueos que la app en pantalla necesita para mapear memoria.
+- **0062, `process_mrelease()`.** `lmkd` recupera al momento la memoria de la
+  app que acaba de matar.
+- **0063, `cgroup.kill`.** Android mata una app entera de una vez y no proceso a
+  proceso.
+- **0064, nombre.**
+
+Para comprobar que Android los usa: `dumpsys activity | grep -i compact` (los
+contadores suben al pasar apps al fondo) y `logcat -b all | grep "was reaped"`.
+
+Se descartó por ahora **MGLRU** (la gestión de memoria del 6.1): el port a 4.19
+que se encontró (crDroid, `sm8250`, rama `15.0-alioth`) no compila al activarlo,
+porque `get_swappiness()` usa una variable que no existe. Son unas 2700 líneas
+en la parte del kernel que decide qué memoria se tira, y un error ahí puede
+estropear datos: no se incluye sin poder probarlo antes.
 
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
@@ -617,7 +651,7 @@ teléfono con Lunaris encontró la clave del módem y la cambió.
 - **[timjosten/mtk_imei](https://github.com/timjosten/mtk_imei)** (el
   original): copia el `.ko` a `data/begonia/` como
   `md_patcher-<versión>.ko` y pon esa misma `<versión>` (el `uname -r`,
-  p. ej. `4.19.325-cip137-st21-PoWeR+`) en el campo `kernel` de
+  p. ej. `4.19.325-cip137-st21-Supreme+`) en el campo `kernel` de
   `config.txt`, con `patch_cert` en 1. El tool lo mete en el zip como
   `vendor/lib/modules/md_patcher.ko` y lo carga por su `md_patcher.rc`.
   Con el `4.14.186` que viene por defecto también funciona.

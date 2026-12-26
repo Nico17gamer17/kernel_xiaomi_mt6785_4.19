@@ -1,0 +1,29 @@
+From dab2fd6c7c9c4610221c374e003984f14645dae7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 16:06:09 +0000
+Subject: [PATCH 64/64] arm64: configs: begonia: Name the kernel Supreme
+
+pox-imei-fixer looks for md_patcher by the name of the kernel and takes
+any one of 4.19.325 when there is none with that name, so the modules
+already installed still work.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index 7e92af86a..dd18fa097 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -1,5 +1,5 @@
+ # Build & DTB Overlay
+-CONFIG_LOCALVERSION="-PoWeR"
++CONFIG_LOCALVERSION="-Supreme"
+ # CONFIG_LOCALVERSION_AUTO is not set
+ CONFIG_DEFAULT_HOSTNAME="Saikrishna1504"
+ CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y
+-- 
+2.43.0
+

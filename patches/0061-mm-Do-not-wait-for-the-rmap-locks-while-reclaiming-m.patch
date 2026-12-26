@@ -1,0 +1,249 @@
+From 818305fc55f1a4f6b97bb82e452a54e53ee948cc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 16:05:13 +0000
+Subject: [PATCH 61/64] mm: Do not wait for the rmap locks while reclaiming
+ memory
+
+kswapd looks at the page tables that map a page to know if it was used
+lately, and it waits for the lock of the anon_vma or of the file to do so.
+Whoever needs the same lock next, for example the main thread of an app
+that maps or unmaps memory, waits behind it. When the lock is busy the page
+is in use: leave it for the next round.
+
+Port of 6d4675e60135 ("mm: don't be stuck to rmap lock on reclaim path"),
+which measured half of the time in uninterruptible sleep when launching
+apps on Android.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ include/linux/fs.h   |  5 +++++
+ include/linux/rmap.h | 15 +++++++++++++--
+ mm/huge_memory.c     |  2 +-
+ mm/memory-failure.c  |  2 +-
+ mm/rmap.c            | 36 ++++++++++++++++++++++++++++++------
+ mm/vmscan.c          |  7 ++++++-
+ 6 files changed, 56 insertions(+), 11 deletions(-)
+
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index 224ab854c..52d5fc1a0 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -525,6 +525,11 @@ static inline void i_mmap_unlock_write(struct address_space *mapping)
+ 	up_write(&mapping->i_mmap_rwsem);
+ }
+ 
++static inline int i_mmap_trylock_read(struct address_space *mapping)
++{
++	return down_read_trylock(&mapping->i_mmap_rwsem);
++}
++
+ static inline void i_mmap_lock_read(struct address_space *mapping)
+ {
+ 	down_read(&mapping->i_mmap_rwsem);
+diff --git a/include/linux/rmap.h b/include/linux/rmap.h
+index 6ae8fb134..4b7b440c3 100644
+--- a/include/linux/rmap.h
++++ b/include/linux/rmap.h
+@@ -115,6 +115,8 @@ enum ttu_flags {
+ 	TTU_SYNC		= 0x200, /* avoid racy checks with PVMW_SYNC */
+ };
+ 
++struct rmap_walk_control;
++
+ #ifdef CONFIG_MMU
+ static inline void get_anon_vma(struct anon_vma *anon_vma)
+ {
+@@ -139,6 +141,11 @@ static inline void anon_vma_unlock_write(struct anon_vma *anon_vma)
+ 	up_write(&anon_vma->root->rwsem);
+ }
+ 
++static inline int anon_vma_trylock_read(struct anon_vma *anon_vma)
++{
++	return down_read_trylock(&anon_vma->root->rwsem);
++}
++
+ static inline void anon_vma_lock_read(struct anon_vma *anon_vma)
+ {
+ 	down_read(&anon_vma->root->rwsem);
+@@ -261,7 +268,8 @@ void remove_migration_ptes(struct page *old, struct page *new, bool locked);
+ /*
+  * Called by memory-failure.c to kill processes.
+  */
+-struct anon_vma *page_lock_anon_vma_read(struct page *page);
++struct anon_vma *page_lock_anon_vma_read(struct page *page,
++					 struct rmap_walk_control *rwc);
+ void page_unlock_anon_vma_read(struct anon_vma *anon_vma);
+ int page_mapped_in_vma(struct page *page, struct vm_area_struct *vma);
+ 
+@@ -276,6 +284,8 @@ int page_mapped_in_vma(struct page *page, struct vm_area_struct *vma);
+  */
+ struct rmap_walk_control {
+ 	void *arg;
++	bool try_lock;	/* do not wait for the lock of the anon_vma or file */
++	bool contended;	/* the walk was given up because of try_lock */
+ 	/*
+ 	 * Return false if page table scanning in rmap_walk should be stopped.
+ 	 * Otherwise, return true.
+@@ -283,7 +293,8 @@ struct rmap_walk_control {
+ 	bool (*rmap_one)(struct page *page, struct vm_area_struct *vma,
+ 					unsigned long addr, void *arg);
+ 	int (*done)(struct page *page);
+-	struct anon_vma *(*anon_lock)(struct page *page);
++	struct anon_vma *(*anon_lock)(struct page *page,
++				      struct rmap_walk_control *rwc);
+ 	bool (*invalid_vma)(struct vm_area_struct *vma, void *arg);
+ };
+ 
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index ea57f38c5..c0fd6ec3f 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -1597,7 +1597,7 @@ vm_fault_t do_huge_pmd_numa_page(struct vm_fault *vmf, pmd_t pmd)
+ 	 */
+ 	get_page(page);
+ 	spin_unlock(vmf->ptl);
+-	anon_vma = page_lock_anon_vma_read(page);
++	anon_vma = page_lock_anon_vma_read(page, NULL);
+ 
+ 	/* Confirm the PMD did not change while page_table_lock was released */
+ 	spin_lock(vmf->ptl);
+diff --git a/mm/memory-failure.c b/mm/memory-failure.c
+index 4bd38f1c7..52fcf6f48 100644
+--- a/mm/memory-failure.c
++++ b/mm/memory-failure.c
+@@ -446,7 +446,7 @@ static void collect_procs_anon(struct page *page, struct list_head *to_kill,
+ 	struct anon_vma *av;
+ 	pgoff_t pgoff;
+ 
+-	av = page_lock_anon_vma_read(page);
++	av = page_lock_anon_vma_read(page, NULL);
+ 	if (av == NULL)	/* Not actually mapped anymore */
+ 		return;
+ 
+diff --git a/mm/rmap.c b/mm/rmap.c
+index df305e24a..dd7dd261d 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -508,7 +508,8 @@ struct anon_vma *page_get_anon_vma(struct page *page)
+  * atomic op -- the trylock. If we fail the trylock, we fall back to getting a
+  * reference like with page_get_anon_vma() and then block on the mutex.
+  */
+-struct anon_vma *page_lock_anon_vma_read(struct page *page)
++struct anon_vma *page_lock_anon_vma_read(struct page *page,
++					 struct rmap_walk_control *rwc)
+ {
+ 	struct anon_vma *anon_vma = NULL;
+ 	struct anon_vma *root_anon_vma;
+@@ -536,6 +537,12 @@ struct anon_vma *page_lock_anon_vma_read(struct page *page)
+ 		goto out;
+ 	}
+ 
++	if (rwc && rwc->try_lock) {
++		anon_vma = NULL;
++		rwc->contended = true;
++		goto out;
++	}
++
+ 	/* trylock failed, we got to sleep */
+ 	if (!atomic_inc_not_zero(&anon_vma->refcount)) {
+ 		anon_vma = NULL;
+@@ -831,8 +838,10 @@ static bool invalid_page_referenced_vma(struct vm_area_struct *vma, void *arg)
+  * @memcg: target memory cgroup
+  * @vm_flags: collect encountered vma->vm_flags who actually referenced the page
+  *
+- * Quick test_and_clear_referenced for all mappings to a page,
+- * returns the number of ptes which referenced the page.
++ * Quick test_and_clear_referenced for all mappings of a page,
++ *
++ * Return: The number of mappings which referenced the page. Return -1 if
++ * the function bailed out due to rmap lock contention.
+  */
+ int page_referenced(struct page *page,
+ 		    int is_locked,
+@@ -848,6 +857,7 @@ int page_referenced(struct page *page,
+ 		.rmap_one = page_referenced_one,
+ 		.arg = (void *)&pra,
+ 		.anon_lock = page_lock_anon_vma_read,
++		.try_lock = true,
+ 	};
+ 
+ 	*vm_flags = 0;
+@@ -878,7 +888,7 @@ int page_referenced(struct page *page,
+ 	if (we_locked)
+ 		unlock_page(page);
+ 
+-	return pra.referenced;
++	return rwc.contended ? -1 : pra.referenced;
+ }
+ 
+ static bool page_mkclean_one(struct page *page, struct vm_area_struct *vma,
+@@ -1806,7 +1816,7 @@ static struct anon_vma *rmap_walk_anon_lock(struct page *page,
+ 	struct anon_vma *anon_vma;
+ 
+ 	if (rwc->anon_lock)
+-		return rwc->anon_lock(page);
++		return rwc->anon_lock(page, rwc);
+ 
+ 	/*
+ 	 * Note: remove_migration_ptes() cannot use page_lock_anon_vma_read()
+@@ -1818,6 +1828,14 @@ static struct anon_vma *rmap_walk_anon_lock(struct page *page,
+ 	if (!anon_vma)
+ 		return NULL;
+ 
++	if (anon_vma_trylock_read(anon_vma))
++		return anon_vma;
++
++	if (rwc->try_lock) {
++		rwc->contended = true;
++		return NULL;
++	}
++
+ 	anon_vma_lock_read(anon_vma);
+ 	return anon_vma;
+ }
+@@ -1909,8 +1927,14 @@ static void rmap_walk_file(struct page *page, struct rmap_walk_control *rwc,
+ 
+ 	pgoff_start = page_to_pgoff(page);
+ 	pgoff_end = pgoff_start + hpage_nr_pages(page) - 1;
+-	if (!locked)
++	if (!locked && !i_mmap_trylock_read(mapping)) {
++		if (rwc->try_lock) {
++			rwc->contended = true;
++			return;
++		}
++
+ 		i_mmap_lock_read(mapping);
++	}
+ 	vma_interval_tree_foreach(vma, &mapping->i_mmap,
+ 			pgoff_start, pgoff_end) {
+ 		unsigned long address = vma_address(page, vma);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index b24cba926..831ffb0a4 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1027,6 +1027,10 @@ static enum page_references page_check_references(struct page *page,
+ 	if (vm_flags & VM_LOCKED)
+ 		return PAGEREF_RECLAIM;
+ 
++	/* rmap lock contention: rotate */
++	if (referenced_ptes == -1)
++		return PAGEREF_KEEP;
++
+ 	if (referenced_ptes) {
+ 		if (PageSwapBacked(page))
+ 			return PAGEREF_ACTIVATE;
+@@ -2172,8 +2176,9 @@ static void shrink_active_list(unsigned long nr_to_scan,
+ 			}
+ 		}
+ 
++		/* Referenced or rmap lock contention: rotate */
+ 		if (page_referenced(page, 0, sc->target_mem_cgroup,
+-				    &vm_flags)) {
++				    &vm_flags) != 0) {
+ 			nr_rotated += hpage_nr_pages(page);
+ 			/*
+ 			 * Identify referenced, file-backed active pages and
+-- 
+2.43.0
+
