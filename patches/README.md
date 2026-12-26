@@ -199,12 +199,12 @@ Al empaquetar: el bootloader usa el árbol de dispositivos de la cabecera de
 `boot`, que sale del archivo `dtb` del zip y no del que va pegado a la imagen. Hay
 que cambiar los dos.
 
-## Supreme Kernel (parches 0059-0064)
+## Supreme Kernel (parches 0059-0065)
 
 Desde aquí el kernel se llama **Supreme** (`4.19.325-cip137-st21-Supreme+`) y
 hay un solo zip para AOSP y ports. Lo exclusivo de One UI va en la rama
-`claude/supreme-oneui`. **Compilado y revisado, pero aún sin probar en un
-teléfono.**
+`claude/supreme-oneui`. La versión de One UI con los parches 0059-0064 arranca
+en One UI 9. El 0065 y la versión general están **sin probar en un teléfono**.
 
 - **0059, refuerzo al tocar.** El 4.14 mantiene un mínimo de CPU mientras se
   toca la pantalla. Este kernel solo tenía los avisos del servicio de energía,
@@ -223,6 +223,13 @@ teléfono.**
 - **0063, `cgroup.kill`.** Android mata una app entera de una vez y no proceso a
   proceso.
 - **0064, nombre.**
+- **0065, hilos pesados a los núcleos grandes.** Medido en One UI 9: al abrir el
+  panel, el hilo de la interfaz solo pasaba en los A76 el 24 % del tiempo que
+  estaba activo. Un hilo que llenaba un A55 no salía de ahí, porque el reparto
+  entre grupos de núcleos no se abre hasta que se llena el grupo entero; y con
+  el sistema cargado se elegía el núcleo al revés (lo ligero a los grandes y lo
+  pesado a los pequeños). El 4.14 no tenía ninguno de los dos problemas. Puede
+  gastar algo más con carga alta: está por medir.
 
 Para comprobar que Android los usa: `dumpsys activity | grep -i compact` (los
 contadores suben al pasar apps al fondo) y `logcat -b all | grep "was reaped"`.
