@@ -5,7 +5,7 @@ Helio G90T (MT6785, 2× Cortex-A76 + 6× Cortex-A55), Mali-G76 MC4 GPU.
 
 It is the LineageOS `lineage-23.2` 4.19 kernel with a series of patches on
 top: improvements ported from the [POX begonia kernel](https://github.com/POX-project/pox-begonia-kernel)
-(4.14), KernelSU-Next root, and new features: charge control, a battery
+(4.14), KernelSU root, and new features: charge control, a battery
 drain monitor, CPU and GPU controls, a display refresh overclock,
 KCAL-style display color, plus a KernelSU module with a WebUI to control
 all of it.
@@ -33,14 +33,24 @@ all of it.
 >
 > One UI 9 port v24 (Android 17): everything that ROM needs from its 4.14
 > kernel was compared with this one and only optional performance nodes are
-> missing, so it takes no new patch. It has not been tried on a phone yet.
+> missing. It boots on a phone, but KernelSU modules did not start: `init` of
+> Android 17 reads `init.rc` in a new way. Patch 0058 fixes that; it has not
+> been tried on a phone yet.
 
-> ❗ **Root manager: you MUST use KernelSU-Next manager v3.4.0.**
-> The kernel ships the KernelSU-Next `v3.4.0-legacy` kernel side, which is
-> versioned to match the **v3.4.0** manager app exactly. Other manager
-> versions (older or newer, such as 3.4.2) will not work correctly
-> with it. Download the manager APK from the
-> [KernelSU-Next v3.4.0 release](https://github.com/KernelSU-Next/KernelSU-Next/releases/tag/v3.4.0).
+> ❗ **Root manager: the official KernelSU app, v3.3.2.**
+> `ksud` loads no module unless the app and the kernel speak the same protocol
+> (UAPI), and this kernel speaks number 7, the one of
+> [KernelSU v3.3.2](https://github.com/tiann/KernelSU/releases/tag/v3.3.2).
+> The KernelSU-Next app is not accepted any more: uninstall it first, your
+> modules stay. Then open KernelSU once and reboot, so that it replaces the
+> `ksud` of the previous app. Modules that change files of `/system` need a
+> [metamodule](https://kernelsu.org/guide/metamodule.html), such as
+> `meta-overlayfs`.
+>
+> KernelSU itself needs a 5.10 kernel. What this one carries is its port to
+> older kernels, the `legacy` branch of
+> [KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/tree/legacy)
+> (December 2026), with the [patches](patches/kernelsu) listed below.
 
 The Spanish version of the full documentation is in
 [`patches/README.md`](patches/README.md).
@@ -60,13 +70,13 @@ The Spanish version of the full documentation is in
 
 1. Open the [Actions](https://github.com/Nico17gamer17/kernel_xiaomi_mt6785_4.19/actions) tab, pick the latest successful
    **Build begonia kernel** run on this branch and download the
-   `begonia-419-ksu-next-…` artifact (a GitHub account is required to
+   `begonia-419-ksu-…` artifact (a GitHub account is required to
    download artifacts). Unzip it once: inside is the flashable
    AnyKernel3 zip.
 2. Back up `boot` in TWRP.
 3. Flash the AnyKernel3 zip in TWRP and reboot.
-4. Install the **KernelSU-Next manager v3.4.0** ([release page](https://github.com/KernelSU-Next/KernelSU-Next/releases/tag/v3.4.0),
-   this exact version, see the note above), then install
+4. Install the **KernelSU app v3.3.2** ([release page](https://github.com/tiann/KernelSU/releases/tag/v3.3.2),
+   see the note above), open it, reboot, then install
    the [Begonia Tweaks](ksu-modules/begonia_tweaks) module (and
    [Display OC](ksu-modules/display_oc) if you want the refresh rate
    overclock). On Lunaris-AOSP 3.14, [Lunaris fix](ksu-modules/lunaris_fix)
@@ -82,10 +92,9 @@ To go back, restore the `boot` backup.
 ## Features
 
 **Root**
-- KernelSU-Next `v3.4.0-legacy`, with manual hooks so `su` works for apps
-  on this non-GKI kernel. Requires the [v3.4.0 manager](https://github.com/KernelSU-Next/KernelSU-Next/releases/tag/v3.4.0).
-
-**Charging and battery**
+- KernelSU (UAPI 7, `legacy` branch of KernelSU-Next), with manual hooks so
+  `su` works for apps on this non-GKI kernel. Requires the
+  [official app v3.3.2](https://github.com/tiann/KernelSU/releases/tag/v3.3.2).
 - Charge limit, resume level, power cap (5–18 W), extra thermal guard and
   bypass mode (run from the charger without charging the battery), in
   `/sys/kernel/battery_protection`.
@@ -351,6 +360,8 @@ The patches live in [`patches/`](patches) and are applied in order with
 | 0055 | Video: accept the `vpud` daemon of 4.14 vendors (HyperOS ports), which froze the phone |
 | 0056 | Fingerprint: do not hold the CPU hotplug lock of the whole kernel during each command to the secure OS |
 | 0057 | NFC: power the secure element; the unused eMMC host took its enable pin (GPIO168) |
+| 0058 | Android 17: `init` reads only `st_size` bytes of `init.rc`, so KernelSU modules never started |
+| [`kernelsu/`](patches/kernelsu) | For KernelSU, not for the kernel: read the init scripts of the modules from `/metadata/vold`; do not sleep with the SELinux policy lock held |
 
 ## Building
 
@@ -358,8 +369,8 @@ The [workflow](.github/workflows/build.yml) builds on every push that
 touches `patches/` (or by hand from the Actions tab):
 
 - applies `patches/*.patch` with `git am --3way` on `lineage-23.2`;
-- adds KernelSU-Next (`v3.4.0-legacy` by default; a manual run can pick
-  another ref or build without root);
+- adds KernelSU from the `legacy` branch of KernelSU-Next (a manual run can
+  pick another commit or build without root) and applies `patches/kernelsu/`;
 - builds with LineageOS Clang r416183b:
   `make O=out ARCH=arm64 k85v1_64_k419_defconfig vendor/begonia.config`;
 - uploads the AnyKernel3 zip, the `md_patcher` module and the build log
@@ -371,8 +382,8 @@ toolchain and defconfig.
 ## Not included
 
 - **SUSFS**: the 4.19 kernel side does not apply cleanly (6 of 19 files),
-  and KernelSU-Next `v3.4.0-legacy` has no SUSFS support or `prctl`
-  channel for it. KernelSU-Next's own per-app module umount is available.
+  and the `legacy` branch of KernelSU-Next has no SUSFS support or `prctl`
+  channel for it. KernelSU's own per-app module umount is available.
 - **GPU or CPU undervolting**: not done.
 - Some POX features depend on 4.14-only drivers or on the POX app: APUSYS
   (not built on MT6785), the silicon/battery calibration engine, and the

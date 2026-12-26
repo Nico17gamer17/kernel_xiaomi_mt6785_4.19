@@ -1,0 +1,37 @@
+Read modules.rc from /metadata/vold too
+
+The legacy branch reports UAPI 7, and since UAPI 6 ksud writes the init
+scripts of the modules to /metadata/vold/ksu/modules.rc when /metadata/vold
+exists. The kernel side of that change was not ported: only the two older
+paths were tried, so those scripts were never loaded.
+
+Same order as kernel/runtime/ksud_integration.c of KernelSU v3.3.2.
+
+diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
+index cb24420d..c8ede400 100644
+--- a/kernel/runtime/ksud_integration.c
++++ b/kernel/runtime/ksud_integration.c
+@@ -69,7 +69,8 @@ static const char KERNEL_SU_RC[] =
+ 
+ 	"\n";
+ 
+-// Prefer /metadata/watchdog/ when present, else /metadata.
++// Prefer /metadata/vold, else /metadata/watchdog, else /metadata.
++#define MODULE_RC_PATH_VOLD "/metadata/vold/ksu/modules.rc"
+ #define MODULE_RC_PATH_WATCHDOG "/metadata/watchdog/ksu/modules.rc"
+ #define MODULE_RC_PATH_DEFAULT "/metadata/ksu/modules.rc"
+ static char *module_rc_buf;
+@@ -78,7 +79,12 @@ static ssize_t module_rc_pos;
+ 
+ static struct file *open_module_rc(const char **chosen_path)
+ {
+-	struct file *f = filp_open(MODULE_RC_PATH_WATCHDOG, O_RDONLY, 0);
++	struct file *f = filp_open(MODULE_RC_PATH_VOLD, O_RDONLY, 0);
++	if (!IS_ERR(f)) {
++		*chosen_path = MODULE_RC_PATH_VOLD;
++		return f;
++	}
++	f = filp_open(MODULE_RC_PATH_WATCHDOG, O_RDONLY, 0);
+ 	if (!IS_ERR(f)) {
+ 		*chosen_path = MODULE_RC_PATH_WATCHDOG;
+ 		return f;

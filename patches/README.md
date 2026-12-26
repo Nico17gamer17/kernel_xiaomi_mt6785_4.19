@@ -8,16 +8,23 @@
 > 0020). Úsala solo en tu propio teléfono y vigila temperatura/batería. Si
 > algo se porta mal, vuelve a la rama `claude/gifted-hamilton-l3joax`.
 
-> ❗ **Gestor de root: tienes que usar SÍ O SÍ la app KernelSU-Next v3.4.0.**
-> El kernel lleva la parte de kernel de KernelSU-Next `v3.4.0-legacy`, cuya
-> versión está ajustada para coincidir exactamente con la app **v3.4.0**.
-> Con otras versiones de la app (más viejas o más nuevas, como la 3.4.2)
-> no funciona bien. Descarga el APK del gestor desde la
-> [release v3.4.0 de KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases/tag/v3.4.0).
+> ❗ **Gestor de root: la app oficial KernelSU v3.3.2.**
+> `ksud` no carga ningún módulo si la app y el kernel no hablan el mismo
+> protocolo (UAPI), y este kernel habla el número 7, el de
+> [KernelSU v3.3.2](https://github.com/tiann/KernelSU/releases/tag/v3.3.2).
+> La app KernelSU-Next ya no vale: desinstálala antes (los módulos se quedan),
+> abre KernelSU una vez y reinicia, para que cambie el `ksud` de la app
+> anterior. Los módulos que cambian archivos de `/system` necesitan un
+> [metamódulo](https://kernelsu.org/es_ES/guide/metamodule.html), como
+> `meta-overlayfs`.
+>
+> KernelSU, por sí mismo, necesita un kernel 5.10. Este lleva su adaptación a
+> kernels más viejos: la rama `legacy` de KernelSU-Next (diciembre de 2026) con
+> los parches de [`kernelsu/`](kernelsu).
 
 El CI (`.github/workflows/build.yml`) aplica todos los `*.patch` de esta
-carpeta con `git am` sobre `lineage-23.2`, añade KernelSU-Next
-(`v3.4.0-legacy`, hook por syscall table + hooks manuales de 0006) y
+carpeta con `git am` sobre `lineage-23.2`, añade KernelSU (rama `legacy` de
+KernelSU-Next con los parches de `kernelsu/`, hooks manuales de 0006) y
 compila `Image.gz-dtb` + módulos.
 
 | Parche | Qué hace |
@@ -76,6 +83,8 @@ compila `Image.gz-dtb` + módulos.
 | **0055** | Vídeo: acepta el `vpud` de los vendor de 4.14 (ports de HyperOS), que usa mensajes de 72 bytes; sin esto repetía la orden sin parar y el teléfono se congelaba |
 | **0056** | Huella: cada orden a la TEE retenía el cerrojo de hotplug de todo el kernel; ahora usa uno propio. Avisa en el registro si la TEE no contesta en 10 s |
 | **0057** | NFC: da corriente al chip seguro (pagos). El nodo de la eMMC, que begonia no tiene, se quedaba con su pin de encendido (GPIO168); la TEE esperaba al chip para siempre |
+| **0058** | Android 17: `init` ya no lee `init.rc` hasta el final, sino los bytes que dice `fstat()`; las órdenes que KernelSU añade detrás no se veían y ningún módulo arrancaba |
+| **[`kernelsu/`](kernelsu)** | Para KernelSU, no para el kernel. 0001: leer también los `.rc` de los módulos en `/metadata/vold`. 0002: no dormir con el cerrojo de la política SELinux tomado |
 
 ## ROMs hechas para el kernel 4.14 (parches 0047-0053)
 
@@ -161,8 +170,8 @@ el árbol de dispositivos de 4.14.
 
 ## One UI 9 port v24 (Android 17)
 
-No lleva parche propio. Se comparó, sin arrancarla, lo que la ROM pide con lo
-que da su kernel (4.14.357-Ultima) y lo que da este:
+Arranca en un teléfono con este kernel. Antes se comparó, sin arrancarla, lo
+que la ROM pide con lo que da su kernel (4.14.357-Ultima) y lo que da este:
 
 - Particiones: erofs con LZ4 y apex en ext4. Este kernel los lee.
 - BPF: su cargador prueba todos los programas de Samsung en cualquier versión
@@ -176,8 +185,14 @@ que da su kernel (4.14.357-Ultima) y lo que da este:
 - Nodos: faltan los de rendimiento de `fpsgo` y parte de `perfmgr`, igual que en
   HyperOS.
 
-**Aún no se ha probado en un teléfono.** El instalador de esa ROM escribe además
-el preloader, `lk`, la TEE, el módem, `dtbo`, `vbmeta` y el recovery.
+Lo que falló fueron los módulos de KernelSU: ninguno arrancaba. KernelSU añade sus órdenes al final de `init.rc` mientras `init` lo
+lee. En la `libbase.so` de Android 17, `ReadFdToString()` pide `st_size` a
+`fstat()` y para al llegar a esos bytes; antes leía hasta el final del archivo.
+El parche 0058 suma esas órdenes al tamaño. Vale para cualquier ROM con
+Android 17, también para HyperOS 4. **Aún no se ha probado en un teléfono.**
+
+El instalador de esa ROM escribe además el preloader, `lk`, la TEE, el módem,
+`dtbo`, `vbmeta` y el recovery.
 
 Al empaquetar: el bootloader usa el árbol de dispositivos de la cabecera de
 `boot`, que sale del archivo `dtb` del zip y no del que va pegado a la imagen. Hay
@@ -494,10 +509,10 @@ comprobar con una app de test de refresco (p.ej. testufo.com).
 La rama de SUSFS para 4.19 (`susfs4ksu` `kernel-4.19`, última de feb 2025)
 necesita dos partes: los hooks del kernel (6 de sus 19 ficheros no
 aplican en este árbol y habría que portarlos) y un parche para KernelSU que
-reciba sus comandos por `prctl`. KernelSU-Next `v3.4.0-legacy` ya no tiene
+reciba sus comandos por `prctl`. la rama `legacy` de KernelSU-Next ya no tiene
 ese canal (usa su propio *supercall*) ni soporte SUSFS, así que el parche
 de KernelSU no sirve tal cual y habría que portarlo a mano, sin poder
-probarlo. Mientras tanto, KernelSU-Next ya trae desmontaje de módulos por
+probarlo. Mientras tanto, KernelSU ya trae desmontaje de módulos por
 app (*kernel umount*) y ocultación de SELinux desde el manager.
 
 ## Lo de POX que NO se portó a esta rama

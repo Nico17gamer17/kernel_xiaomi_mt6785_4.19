@@ -1,0 +1,75 @@
+Do not sleep while the SELinux policy lock is held
+
+The rules are now applied with preemption off under write_lock(). KernelSU
+allocates with GFP_ATOMIC there, but it also calls avtab_insert_nonunique()
+and hashtab_insert(), which belong to the kernel and use GFP_KERNEL in 4.19.
+If memory runs short they can sleep with the lock held, and every other CPU
+that checks a permission stops. Forbid direct reclaim meanwhile, which is
+the only part of the allocator that sleeps.
+
+diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
+index 22f65a0b..d7e3e3de 100644
+--- a/kernel/selinux/rules.c
++++ b/kernel/selinux/rules.c
+@@ -14,6 +14,12 @@
+ #include <linux/sched.h>
+ #endif
+ #include <linux/stop_machine.h>
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
++#include <linux/sched/mm.h>
++#else
++static inline unsigned int memalloc_noreclaim_save(void) { return 0; }
++static inline void memalloc_noreclaim_restore(unsigned int flags) {}
++#endif
+ 
+ #include "uapi/selinux.h"
+ #include "klog.h" // IWYU pragma: keep
+@@ -241,6 +247,7 @@ out_unlock:
+ 
+ 	db = get_policydb();
+ 	rwlock_t *lock = ksu_get_policy_rwlock();
++	unsigned int noreclaim_flags;
+ 
+ 	if (!lock)
+ 		goto do_stop_machine;
+@@ -252,11 +259,18 @@ out_unlock:
+ 	 * that reaches security_compute_av() (6-way soft lockup + RCU stall).
+ 	 * Nothing below may sleep - allocations must be GFP_ATOMIC.
+ 	 */
++	/*
++	 * avtab_insert_node() and hashtab_insert() belong to the kernel and
++	 * allocate with GFP_KERNEL below 5.10: forbid direct reclaim, the only
++	 * part of the allocator that can sleep.
++	 */
++	noreclaim_flags = memalloc_noreclaim_save();
+ 	write_lock(lock);
+ 
+ 	apply_kernelsu_rules_fn((void *)db);
+ 
+ 	write_unlock(lock);
++	memalloc_noreclaim_restore(noreclaim_flags);
+ 	/*
+ 	 * ksu_policydb_fixup_len() takes a GFP_KERNEL kvmalloc(), so it must run
+ 	 * with the write lock released: sleeping while the write side is held is
+@@ -748,6 +762,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+ 	ctx.ctx_data_len = (u64)data_len;
+ 
+ 	rwlock_t *lock = ksu_get_policy_rwlock();
++	unsigned int noreclaim_flags;
+ 	if (!lock)
+ 		goto do_stop_machine;
+ 
+@@ -758,11 +773,13 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+ 	 * every CPU that reaches security_compute_av() (6-way soft lockup +
+ 	 * RCU stall). Nothing below may sleep - allocations are GFP_ATOMIC.
+ 	 */
++	noreclaim_flags = memalloc_noreclaim_save();
+ 	write_lock(lock);
+ 
+ 	ret = handle_sepolicy_fn((void *)&ctx);
+ 
+ 	write_unlock(lock);
++	memalloc_noreclaim_restore(noreclaim_flags);
+ 	/* See apply_kernelsu_rules(): fixup_len may sleep, keep it unlocked. */
+ 	ksu_policydb_fixup_len(get_policydb(), "handle_sepolicy");
+ 	goto out_done;
