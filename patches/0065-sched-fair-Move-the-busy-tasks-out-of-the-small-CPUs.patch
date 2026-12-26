@@ -1,0 +1,160 @@
+From 3151714b521e7a6a10a675730d7c1d27030f7595 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 17:39:37 +0000
+Subject: [PATCH] sched/fair: Move the busy tasks out of the small CPUs
+
+A task that keeps a small CPU busy stayed there: the load balance between
+clusters is closed until the whole cluster is overutilized, and one task is
+not enough for that.
+
+When the system was overutilized, the wakeup path chose the wrong way around.
+It walks the clusters expecting the small one first, as in the 4.14 kernel,
+but here the list is sorted from big to small: any light task took the first
+idle big CPU, and the tasks that ask for a big one ended in a small one. The
+test for the latter was also out of reach, because the utilization of a task
+on a small CPU never goes above the capacity of that CPU. It ignored the
+clamps, and with them the touch boost, and it asked for prefer_idle, which
+some systems (One UI 9 here) turn off for the app on screen.
+
+The 4.14 kernel has a lower threshold and looks at the running task on every
+tick (check_for_migration()). Do the same with what is already here: ask
+whether the task fits, and let the misfit tasks through the load balance.
+Tasks that cannot run on a bigger CPU are not misfits.
+
+Seen on One UI: the main thread of SystemUI spent 24% of its busy time on
+the big CPUs while the notification panel was opening, with frames of 48 ms.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ kernel/sched/fair.c | 64 +++++++++++++++++++++++++++++++--------------
+ 1 file changed, 45 insertions(+), 19 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 630030766..a516bfca2 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -3962,6 +3962,19 @@ static inline int task_fits_capacity(struct task_struct *p, long capacity)
+ 	return capacity * 1024 > uclamp_task_util(p) * capacity_margin;
+ }
+ 
++/* Is there a CPU with more capacity than @cpu where @p can run? */
++static inline bool task_has_bigger_cpu(struct task_struct *p, int cpu)
++{
++	unsigned long cap = capacity_orig_of(cpu);
++	int i;
++
++	for_each_cpu_and(i, &p->cpus_allowed, cpu_active_mask)
++		if (capacity_orig_of(i) > cap)
++			return true;
++
++	return false;
++}
++
+ static inline void update_misfit_status(struct task_struct *p, struct rq *rq)
+ {
+ 	if (!static_branch_unlikely(&sched_asym_cpucapacity))
+@@ -3972,12 +3985,18 @@ static inline void update_misfit_status(struct task_struct *p, struct rq *rq)
+ 		return;
+ 	}
+ 
+-	if (task_fits_capacity(p, capacity_of(cpu_of(rq)))) {
++	/*
++	 * A task that has nowhere better to go is not a misfit: it would only
++	 * hide the ones that can be helped.
++	 */
++	if (task_fits_capacity(p, capacity_of(cpu_of(rq))) ||
++	    !task_has_bigger_cpu(p, cpu_of(rq))) {
+ 		rq->misfit_task_load = 0;
+ 		return;
+ 	}
+ 
+-	rq->misfit_task_load = task_h_load(p);
++	/* never 0: the load of a task in a small group can round down to it */
++	rq->misfit_task_load = max_t(unsigned long, task_h_load(p), 1);
+ }
+ 
+ #else /* CONFIG_SMP */
+@@ -6707,22 +6726,29 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
+  * cpu id or
+  * -1 if target CPU is not found
+  */
+-int find_best_idle_cpu(struct task_struct *p, bool prefer_idle)
++static int find_best_idle_cpu(struct task_struct *p)
+ {
+ 	int i;
+ 	int best_idle_cpu = -1;
+ 	struct cpumask *tsk_cpus_allow = &p->cpus_allowed;
+-	int min_cap = capacity_orig_of(0);
+-	int prefer_big = prefer_idle && (task_util(p) > min_cap);
++	/*
++	 * The utilization of a task that runs on a small CPU never goes above
++	 * the capacity of that CPU: ask whether it fits there, not whether it
++	 * is larger. This also takes the clamps into account. It does not
++	 * depend on prefer_idle: many systems leave that off for the app on
++	 * screen.
++	 */
++	bool prefer_big = !task_fits_capacity(p, capacity_orig_of(0));
+ 	struct perf_order_domain *domain;
+-	struct list_head *pos;
+ 
+ 	if (!pod_is_ready())
+ 		return best_idle_cpu;
+ 
+-	list_for_each(pos, &perf_order_domains) {
+-		domain = list_entry(pos, struct perf_order_domain,
+-					perf_order_domains);
++	/*
++	 * From small to big: the first idle CPU, or the last one for the tasks
++	 * that want a big one. The list itself goes the other way around.
++	 */
++	for_each_perf_domain_ascending(domain) {
+ 		for_each_cpu(i, &domain->possible_cpus) {
+ 
+ 			/* tsk with prefer idle to find bigger idle cpu */
+@@ -6736,9 +6762,6 @@ int find_best_idle_cpu(struct task_struct *p, bool prefer_idle)
+ 				continue;
+ #endif
+ 
+-			/* favoring tasks that prefer idle cpus
+-			 * to improve latency.
+-			 */
+ 			if (idle_cpu(i)) {
+ 				best_idle_cpu = i;
+ 				if (!prefer_big)
+@@ -6845,14 +6868,9 @@ static int
+ ___select_idle_sibling(struct task_struct *p, int prev_cpu, int new_cpu)
+ {
+ 	if (sched_feat(SCHED_MTK_EAS)) {
+-#ifdef CONFIG_SCHED_TUNE
+-		bool prefer_idle = uclamp_latency_sensitive(p) > 0;
+-#else
+-		bool prefer_idle = true;
+-#endif
+ 		int idle_cpu;
+ 
+-		idle_cpu = find_best_idle_cpu(p, prefer_idle);
++		idle_cpu = find_best_idle_cpu(p);
+ 		if (idle_cpu >= 0)
+ 			new_cpu = idle_cpu;
+ 		else
+@@ -9970,7 +9988,15 @@ static struct sched_group *find_busiest_group(struct lb_env *env)
+ 			intra = is_intra_domain(local_cpu, busiest_cpu);
+ 		}
+ 
+-		if (rcu_dereference(rd->pd) && !READ_ONCE(rd->overutilized))
++		/*
++		 * Here a cluster is overutilized when it is as a whole, so one
++		 * busy task on a small CPU does not count and nothing would
++		 * ever move it while it keeps running. Let the misfit tasks
++		 * through; the rest is left to the energy aware wakeup.
++		 */
++		if (rcu_dereference(rd->pd) && !READ_ONCE(rd->overutilized) &&
++		    !(sds.busiest &&
++		      sds.busiest_stat.group_type == group_misfit_task))
+ 			if (!sched_feat(SCHED_MTK_EAS) ||
+ 				(sched_feat(SCHED_MTK_EAS) && !intra))
+ 				goto out_balanced;
+-- 
+2.43.0
+
