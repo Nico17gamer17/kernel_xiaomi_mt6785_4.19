@@ -596,9 +596,10 @@ kernel (vermagic y CRCs de `MODVERSIONS` exactos). Está en el artefacto
 `md_patcher-<versión>` y dentro del zip, en la carpeta
 `pox-imei-fixer/` (AnyKernel3 no la flashea).
 
-El mismo `.ko` sirve para las dos herramientas; es un módulo, así que
-hay que usar el compilado contra este kernel exacto (vermagic y CRCs de
-`MODVERSIONS`), no uno prebuilt de otra versión.
+El mismo `.ko` sirve para las dos herramientas. El de 4.14 que trae mtk_imei
+también carga: el árbol base ignora la versión de los módulos y recoloca
+`init` y `exit` en `struct module` (commit `c3cd60eed`, hecho para esto). En un
+teléfono con Lunaris encontró la clave del módem y la cambió.
 
 - **[pox-imei-fixer](https://github.com/POX-project/pox-imei-fixer)**:
   copia el `.ko` a `data/begonia/` y genera el paquete (`./mtk_imei.sh`).
@@ -609,7 +610,7 @@ hay que usar el compilado contra este kernel exacto (vermagic y CRCs de
   p. ej. `4.19.325-cip137-st21-PoWeR+`) en el campo `kernel` de
   `config.txt`, con `patch_cert` en 1. El tool lo mete en el zip como
   `vendor/lib/modules/md_patcher.ko` y lo carga por su `md_patcher.rc`.
-  Los `.ko` que trae para begonia son de 4.14, no cargan en este kernel.
+  Con el `4.14.186` que viene por defecto también funciona.
 
 Úsalo solo para restaurar el IMEI original de tu propio teléfono (el de
 la etiqueta o la caja) y guarda el backup de particiones de módem que
