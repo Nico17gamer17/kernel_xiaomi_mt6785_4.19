@@ -1,0 +1,783 @@
+From d608ac9d1e72c7ed9eeef54ed879e91d9a8c77c2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 19:32:50 +0000
+Subject: [PATCH 67/67] perfmgr: Set the CPU speed from the frames of the app
+ on screen
+
+The graphics library of MediaTek systems tells the kernel when a thread
+hands over a frame, through /proc/perfmgr/perf_ioctl. This kernel did not
+have that node and the notifications were lost. FPSGO, which uses them in
+the 4.14 kernel, can not be ported: the part that works out the cost of a
+frame is a closed module for that kernel, and without it the rest never
+raises anything.
+
+Do the useful part here in a small driver of our own. While an app is on
+screen, keep a minimum utilization for the threads that make its frames,
+taken from what they use; ask for more if frames are missed with the CPU
+busy, not if the GPU or the app itself sets the pace; and go to the
+maximum while a late frame is still being made. It goes away 250 ms after
+the last frame, and it never lowers what the scheduler would choose.
+
+/sys/module/frame_boost/parameters/enabled turns it off at run time;
+/proc/perfmgr/frame_boost shows what it does. Systems that do not send the
+notifications are not affected.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ drivers/misc/mediatek/performance/Makefile    |   2 +-
+ .../misc/mediatek/performance/frame_boost.c   | 696 ++++++++++++++++++
+ .../mediatek/performance/include/boost_ctrl.h |  10 +
+ .../misc/mediatek/performance/perfmgr_main.c  |   1 +
+ 4 files changed, 708 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/misc/mediatek/performance/frame_boost.c
+
+diff --git a/drivers/misc/mediatek/performance/Makefile b/drivers/misc/mediatek/performance/Makefile
+index a99a52776..474a50603 100644
+--- a/drivers/misc/mediatek/performance/Makefile
++++ b/drivers/misc/mediatek/performance/Makefile
+@@ -22,7 +22,7 @@ endif
+ obj-y += perfmgr_main.o
+ obj-y += gaming_mode.o
+ obj-y += gaming_mode_compat.o
+-obj-$(CONFIG_UCLAMP_SCHEDTUNE) += legacy_hints.o touch_boost.o
++obj-$(CONFIG_UCLAMP_SCHEDTUNE) += legacy_hints.o touch_boost.o frame_boost.o
+ obj-y += base/
+ 
+ #ifeq (,$(findstring mt8,$(CONFIG_MTK_PLATFORM)))
+diff --git a/drivers/misc/mediatek/performance/frame_boost.c b/drivers/misc/mediatek/performance/frame_boost.c
+new file mode 100644
+index 000000000..f5e86be40
+--- /dev/null
++++ b/drivers/misc/mediatek/performance/frame_boost.c
+@@ -0,0 +1,696 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * CPU speed from the frames of the app on screen
++ *
++ * The graphics library of the systems made for MediaTek phones tells the
++ * kernel, through /proc/perfmgr/perf_ioctl, when a thread hands over a frame.
++ * MediaTek's FPSGO uses that, but the part of it that works out what a frame
++ * costs is a closed module for the 4.14 kernel. This is not FPSGO and shares no
++ * code with it: only the interface to the system is the same.
++ *
++ * For each thread that hands over frames, while it is in the top-app group:
++ *
++ *  - Look at how much CPU the threads that make the frame need, and keep that
++ *    as their minimum utilization. In a normal app the main thread and
++ *    RenderThread work one after the other within the frame, so what counts is
++ *    both together, which the scheduler can not know. In a game they are the
++ *    thread that hands over the frame and the two busiest ones of the process,
++ *    each for itself. The minimum goes up at once and comes down slowly.
++ *  - If frames are missed while the CPU is busy, ask for more in proportion.
++ *    If they are missed while it is not, the GPU or the app itself sets the
++ *    pace, and more CPU would only heat the phone.
++ *  - If a frame is late and its threads are still working, go to the maximum
++ *    until it is out, for 100 ms at most.
++ *
++ * It only touches the minimum of those threads. That goes away 250 ms after
++ * the last frame, the maximum clamps still win, and nothing here can lower the
++ * speed below what the scheduler would choose alone. There is no boost in the
++ * battery mode of Kprofiles.
++ *
++ * /sys/module/frame_boost/parameters/{enabled,headroom_pct,rescue_pct}
++ * /proc/perfmgr/frame_boost: what it is doing now (root only)
++ *
++ * On systems that do not send the notifications this does nothing.
++ */
++#define pr_fmt(fmt) "frame_boost: " fmt
++
++#include <linux/compat.h>
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/proc_fs.h>
++#include <linux/sched/cputime.h>
++#include <linux/sched/rt.h>
++#include <linux/sched/schedtune.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#include "boost_ctrl.h"
++#include "gaming_mode.h"
++
++/* ---- interface of the system ---- */
++
++struct perf_package {
++	__u32 tid;
++	__u32 start;
++	__u64 frame_time;
++	__u64 frame_id;
++	__s32 value;
++	__u64 identifier;
++};
++
++#define PERF_QUEUE		_IOW('g', 1, struct perf_package)
++#define PERF_DEQUEUE		_IOW('g', 3, struct perf_package)
++#define PERF_VSYNC		_IOW('g', 5, struct perf_package)
++#define PERF_TOUCH		_IOW('g', 10, struct perf_package)
++#define PERF_SWAP_BUFFER	_IOW('g', 14, struct perf_package)
++#define PERF_QUEUE_CONNECT	_IOW('g', 15, struct perf_package)
++#define PERF_BQID		_IOW('g', 16, struct perf_package)
++
++/* ---- settings ---- */
++
++static bool enabled = true;
++module_param(enabled, bool, 0644);
++MODULE_PARM_DESC(enabled, "CPU speed from the frames of the app on screen");
++static unsigned int headroom_pct = 20;
++module_param(headroom_pct, uint, 0644);
++MODULE_PARM_DESC(headroom_pct, "extra over what the threads need, 0..100 %");
++static unsigned int rescue_pct = 100;
++module_param(rescue_pct, uint, 0644);
++MODULE_PARM_DESC(rescue_pct, "minimum utilization for a late frame, 0..100 %");
++
++#define MAX_RENDERS	8
++#define MAX_THREADS	3		/* the first one hands over the frame */
++#define NR_INTERVALS	8
++
++#define RESCUE_NS	(100 * NSEC_PER_MSEC)
++#define RELEASE_NS	(250 * NSEC_PER_MSEC)
++#define FORGET_NS	(2 * (u64)NSEC_PER_SEC)
++
++#define SCAN_PERIOD_NS	(2 * (u64)NSEC_PER_SEC)
++#define SCAN_SAMPLE_MS	200
++#define SCAN_THREADS	512
++
++/* below this utilization the scheduler alone is enough */
++#define MIN_UTIL	(SCHED_CAPACITY_SCALE / 10)
++/* do not take the rq lock for smaller changes than this */
++#define UTIL_STEP	(SCHED_CAPACITY_SCALE / 32)
++
++struct frame_thread {
++	struct task_struct *task;	/* referenced */
++	u64 runtime;			/* at the last frame */
++	unsigned int busy;		/* % of the last frame */
++	unsigned int need;		/* utilization */
++};
++
++struct render {
++	struct frame_thread thread[MAX_THREADS];
++	bool ui;			/* a normal app, not a game */
++	bool rescued;			/* this frame */
++	u64 last;			/* last frame; ns */
++	u64 late;			/* a frame is late after this; ns */
++	u64 target;			/* ns */
++	u64 last_scan;
++	u32 interval[NR_INTERVALS];	/* ns */
++	unsigned int pos, count;
++	unsigned long frames, missed, rescues;
++	struct hrtimer timer;
++	struct work_struct work;
++};
++
++/* All of the above, and the calls to sched_set_frame_util() */
++static DEFINE_MUTEX(lock);
++static struct render renders[MAX_RENDERS];
++static struct workqueue_struct *wq;
++
++/* ---- threads ---- */
++
++static void thread_set(struct frame_thread *t, struct task_struct *p)
++{
++	if (t->task == p)
++		return;
++	if (t->task) {
++		sched_set_frame_util(t->task, 0);
++		put_task_struct(t->task);
++	}
++	memset(t, 0, sizeof(*t));
++	if (p) {
++		get_task_struct(p);
++		t->task = p;
++		t->runtime = task_sched_runtime(p);
++	}
++}
++
++static void thread_apply(struct frame_thread *t, unsigned int util)
++{
++	unsigned int old;
++
++	/* the real time ones already run at full speed */
++	if (!t->task || rt_task(t->task))
++		return;
++	if (util < MIN_UTIL)
++		util = 0;
++	util = min_t(unsigned int, util, SCHED_CAPACITY_SCALE);
++
++	old = t->task->frame_util_min;
++	if (util && old && util < SCHED_CAPACITY_SCALE &&
++	    abs((int)util - (int)old) < UTIL_STEP)
++		return;
++	sched_set_frame_util(t->task, util);
++}
++
++static void render_apply_need(struct render *r)
++{
++	int i;
++
++	for (i = 0; i < MAX_THREADS; i++)
++		thread_apply(&r->thread[i], r->thread[i].need);
++}
++
++static void render_apply(struct render *r, unsigned int util)
++{
++	int i;
++
++	for (i = 0; i < MAX_THREADS; i++)
++		thread_apply(&r->thread[i], util);
++}
++
++static void render_forget(struct render *r)
++{
++	int i;
++
++	for (i = 0; i < MAX_THREADS; i++)
++		thread_set(&r->thread[i], NULL);
++}
++
++/* Utilization of the thread when it works, not counting how it decays later */
++static unsigned int thread_util(struct task_struct *p)
++{
++	unsigned int util = READ_ONCE(p->se.avg.util_avg);
++
++	util = max(util, READ_ONCE(p->se.avg.util_est.enqueued));
++	util = max(util, READ_ONCE(p->se.avg.util_est.ewma));
++
++	return min_t(unsigned int, util, SCHED_CAPACITY_SCALE);
++}
++
++/* ---- the busiest threads of a game ---- */
++
++static struct {
++	struct delayed_work work;
++	struct task_struct *render;	/* referenced; NULL: free */
++	bool second;
++	int count;
++	struct {
++		pid_t pid;
++		u64 runtime;
++	} thread[SCAN_THREADS];
++} scan;
++
++static void scan_first(void)
++{
++	struct task_struct *t;
++	int n = 0;
++
++	rcu_read_lock();
++	for_each_thread(scan.render, t) {
++		if (n == SCAN_THREADS)
++			break;
++		scan.thread[n].pid = t->pid;
++		scan.thread[n].runtime = READ_ONCE(t->se.sum_exec_runtime);
++		n++;
++	}
++	rcu_read_unlock();
++	scan.count = n;
++}
++
++static void scan_second(void)
++{
++	/* at least a tenth of a CPU */
++	const u64 least = SCAN_SAMPLE_MS * NSEC_PER_MSEC / 10;
++	struct task_struct *best[MAX_THREADS - 1] = { };
++	u64 used[MAX_THREADS - 1] = { };
++	struct task_struct *t;
++	int i, j, n = 0;
++
++	rcu_read_lock();
++	for_each_thread(scan.render, t) {
++		u64 delta;
++
++		/* both lists are in the same order; threads come and go */
++		for (i = n; i < scan.count && scan.thread[i].pid != t->pid; i++)
++			;
++		if (i == scan.count)
++			continue;
++		n = i + 1;
++		if (t == scan.render)
++			continue;
++
++		delta = READ_ONCE(t->se.sum_exec_runtime) -
++			scan.thread[i].runtime;
++		if (delta < least)
++			continue;
++		for (i = 0; i < ARRAY_SIZE(best); i++)
++			if (delta > used[i])
++				break;
++		if (i == ARRAY_SIZE(best))
++			continue;
++		for (j = ARRAY_SIZE(best) - 1; j > i; j--) {
++			best[j] = best[j - 1];
++			used[j] = used[j - 1];
++		}
++		best[i] = t;
++		used[i] = delta;
++	}
++	for (i = 0; i < ARRAY_SIZE(best); i++)
++		if (best[i])
++			get_task_struct(best[i]);
++	rcu_read_unlock();
++
++	mutex_lock(&lock);
++	for (i = 0; i < MAX_RENDERS; i++) {
++		struct render *r = &renders[i];
++
++		if (r->thread[0].task != scan.render || r->ui)
++			continue;
++		/* the same two in another order are the same two */
++		if (best[0] && best[0] == r->thread[2].task)
++			swap(best[0], best[1]);
++		for (j = 0; j < ARRAY_SIZE(best); j++)
++			thread_set(&r->thread[j + 1], best[j]);
++	}
++	mutex_unlock(&lock);
++
++	for (i = 0; i < ARRAY_SIZE(best); i++)
++		if (best[i])
++			put_task_struct(best[i]);
++}
++
++static void scan_fn(struct work_struct *work)
++{
++	struct task_struct *render = scan.render;
++
++	if (!scan.second) {
++		scan_first();
++		scan.second = true;
++		queue_delayed_work(wq, &scan.work,
++				   msecs_to_jiffies(SCAN_SAMPLE_MS));
++		return;
++	}
++
++	scan_second();
++	scan.second = false;
++	/* free for the next one, which looks at it with the lock */
++	mutex_lock(&lock);
++	scan.render = NULL;
++	mutex_unlock(&lock);
++	put_task_struct(render);
++}
++
++static void scan_start(struct render *r, u64 now)
++{
++	if (scan.render || (r->last_scan && now - r->last_scan < SCAN_PERIOD_NS))
++		return;
++	r->last_scan = now;
++	scan.render = r->thread[0].task;
++	get_task_struct(scan.render);
++	queue_delayed_work(wq, &scan.work, 0);
++}
++
++/* ---- frames ---- */
++
++#ifdef CONFIG_MTK_FB
++unsigned int primary_display_get_fps_nolock(void);
++#endif
++
++static u64 vsync_ns(void)
++{
++#ifdef CONFIG_MTK_FB
++	unsigned int fps = primary_display_get_fps_nolock();
++
++	/* the display driver keeps it as either of the two */
++	if (fps > 1000)
++		fps /= 100;
++	if (fps >= 30 && fps <= 144)
++		return NSEC_PER_SEC / fps;
++#endif
++	return NSEC_PER_SEC / 60;
++}
++
++/*
++ * Time for a frame: as many refreshes of the screen as the app takes when it
++ * goes well. A game made for 30 fps must not be treated as one that does not
++ * reach 60.
++ */
++static u64 target_ns(struct render *r, u64 vsync, unsigned int busiest)
++{
++	unsigned int n = min_t(unsigned int, r->count, NR_INTERVALS);
++	u32 first = U32_MAX, second = U32_MAX;
++	unsigned int i, refreshes;
++
++	if (n < NR_INTERVALS / 2)
++		return vsync;
++
++	/* the second shortest, as a single short one means nothing */
++	for (i = 0; i < n; i++) {
++		if (r->interval[i] < first) {
++			second = first;
++			first = r->interval[i];
++		} else if (r->interval[i] < second) {
++			second = r->interval[i];
++		}
++	}
++	refreshes = clamp_t(unsigned int,
++			    div64_u64(second + vsync / 2, vsync), 1, 4);
++	/* a thread that never rests: it is slow, not made for this pace */
++	if (busiest >= 90 && refreshes > 1)
++		refreshes--;
++
++	return refreshes * vsync;
++}
++
++static void frame_need(struct render *r, u64 vsync, u64 interval)
++{
++	unsigned int busiest = 0, busy = 0, headroom, i, pct;
++	unsigned int util[MAX_THREADS] = { };
++	u64 now_runtime, avg = 0;
++	bool working;
++
++	for (i = 0; i < MAX_THREADS; i++) {
++		struct frame_thread *t = &r->thread[i];
++
++		if (!t->task)
++			continue;
++		now_runtime = task_sched_runtime(t->task);
++		t->busy = min_t(u64, 100, div64_u64((now_runtime - t->runtime) *
++						    100, interval));
++		t->runtime = now_runtime;
++		util[i] = thread_util(t->task);
++		busiest = max(busiest, t->busy);
++		busy += t->busy;
++	}
++
++	working = (r->ui ? busy : busiest) >= 50;
++
++	/* the app had nothing to draw for a moment: not a slow frame */
++	if (!working && interval > 4 * vsync)
++		return;
++
++	r->interval[r->pos] = interval;
++	r->pos = (r->pos + 1) % NR_INTERVALS;
++	r->count++;
++	r->target = target_ns(r, vsync, busiest);
++
++	/* the last four frames */
++	for (i = 1; i <= NR_INTERVALS / 2; i++)
++		avg += r->interval[(r->pos + NR_INTERVALS - i) % NR_INTERVALS];
++	avg /= NR_INTERVALS / 2;
++
++	pct = 100;
++	if (working && interval > r->target + r->target / 4)
++		r->missed++;
++	if (working && r->count >= NR_INTERVALS / 2 && avg > r->target)
++		pct = min_t(u64, 200, div64_u64(avg * 100, r->target));
++	headroom = min(READ_ONCE(headroom_pct), 100U);
++	pct = pct * (100 + headroom) / 100;
++
++	if (r->ui) {
++		/* one after the other, but the next frame may overlap */
++		util[0] = max(util[0], util[1]) + min(util[0], util[1]) / 2;
++		util[1] = util[0];
++	}
++
++	for (i = 0; i < MAX_THREADS; i++) {
++		struct frame_thread *t = &r->thread[i];
++		unsigned int need;
++
++		need = min_t(unsigned int, util[i] * pct / 100,
++			     SCHED_CAPACITY_SCALE);
++		if (need >= t->need)
++			t->need = need;
++		else
++			t->need -= DIV_ROUND_UP(t->need - need, 8);
++	}
++}
++
++static struct render *render_get(u64 now)
++{
++	struct render *r, *oldest = NULL;
++
++	for (r = renders; r < renders + MAX_RENDERS; r++) {
++		if (r->thread[0].task == current)
++			return r;
++		if (!r->thread[0].task) {
++			if (!oldest || oldest->thread[0].task)
++				oldest = r;
++		} else if (!oldest || (oldest->thread[0].task &&
++				       r->last < oldest->last)) {
++			oldest = r;
++		}
++	}
++
++	r = oldest;
++	if (r->thread[0].task && now - r->last < RELEASE_NS)
++		return NULL;		/* all in use */
++
++	render_forget(r);
++	r->last = 0;
++	r->late = 0;
++	r->target = 0;
++	r->last_scan = 0;
++	r->pos = r->count = 0;
++	r->rescued = false;
++	r->frames = r->missed = r->rescues = 0;
++	memset(r->interval, 0, sizeof(r->interval));
++
++	/* the name that Android gives to it; games have "RenderThread 1" */
++	r->ui = !strcmp(current->comm, "RenderThread") ||
++		current == current->group_leader;
++	thread_set(&r->thread[0], current);
++	if (r->ui && current != current->group_leader)
++		thread_set(&r->thread[1], current->group_leader);
++
++	return r;
++}
++
++/* The calling thread finished a frame and hands it over. */
++static void frame_queued(void)
++{
++	bool on = READ_ONCE(enabled) && gaming_mode_get() >= 0 &&
++		  schedtune_task_in_group(current, "top-app");
++	u64 now, interval, vsync = vsync_ns();
++	struct render *r;
++	int i;
++
++	if (!on && !READ_ONCE(current->frame_util_min))
++		return;
++
++	mutex_lock(&lock);
++	now = ktime_get_ns();
++	r = render_get(now);
++	if (!r)
++		goto out;
++	if (!on) {
++		hrtimer_cancel(&r->timer);
++		render_forget(r);
++		goto out;
++	}
++
++	interval = now - r->last;
++	/* a second window of the same frame */
++	if (r->last && interval < vsync / 2)
++		goto out;
++
++	r->frames++;
++	if (!r->last || interval > RELEASE_NS) {
++		/* the first after a pause: what it needed before is a start */
++		for (i = 0; i < MAX_THREADS; i++)
++			if (r->thread[i].task)
++				r->thread[i].runtime =
++					task_sched_runtime(r->thread[i].task);
++		if (!r->target)
++			r->target = vsync;
++	} else {
++		frame_need(r, vsync, interval);
++	}
++	r->last = now;
++	r->rescued = false;
++	render_apply_need(r);
++
++	/* in the gaming mode, sooner */
++	r->late = r->target + r->target / (gaming_mode_get() > 0 ? 8 : 4);
++	hrtimer_start(&r->timer, ns_to_ktime(r->late), HRTIMER_MODE_REL);
++
++	if (!r->ui)
++		scan_start(r, now);
++out:
++	mutex_unlock(&lock);
++}
++
++static bool render_working(struct render *r)
++{
++	int i;
++
++	for (i = 0; i < MAX_THREADS; i++)
++		if (r->thread[i].task &&
++		    READ_ONCE(r->thread[i].task->state) == TASK_RUNNING)
++			return true;
++
++	return false;
++}
++
++/* The next frame did not come in time. */
++static void render_late(struct work_struct *work)
++{
++	struct render *r = container_of(work, struct render, work);
++	u64 since, next;
++
++	mutex_lock(&lock);
++	if (!r->thread[0].task)
++		goto out;
++	since = ktime_get_ns() - r->last;
++	if (since < r->late)
++		goto out;	/* it did, the timer is set again */
++
++	if (since >= FORGET_NS) {
++		render_forget(r);
++		goto out;
++	}
++
++	if (since >= RELEASE_NS) {
++		render_apply(r, 0);
++		next = FORGET_NS;
++	} else if (!r->rescued && render_working(r)) {
++		r->rescued = true;
++		r->rescues++;
++		render_apply(r, min(READ_ONCE(rescue_pct), 100U) *
++			     SCHED_CAPACITY_SCALE / 100);
++		next = min_t(u64, since + RESCUE_NS, RELEASE_NS);
++	} else {
++		r->rescued = true;
++		render_apply_need(r);
++		next = RELEASE_NS;
++	}
++	hrtimer_start(&r->timer, ns_to_ktime(max_t(s64, next - since,
++						   NSEC_PER_MSEC)),
++		      HRTIMER_MODE_REL);
++out:
++	mutex_unlock(&lock);
++}
++
++static enum hrtimer_restart render_timer(struct hrtimer *timer)
++{
++	struct render *r = container_of(timer, struct render, timer);
++
++	queue_work(wq, &r->work);
++
++	return HRTIMER_NORESTART;
++}
++
++/* ---- nodes ---- */
++
++static long perf_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct perf_package pkg;
++
++	switch (cmd) {
++	case PERF_QUEUE:
++		if (copy_from_user(&pkg, (void __user *)arg, sizeof(pkg)))
++			return -EFAULT;
++		/* 1 before handing it over, 0 after */
++		if (pkg.start == 1)
++			frame_queued();
++		/*
++		 * The system takes the first answer as the version of FPSGO,
++		 * and with 0 it sends what is used here and nothing else.
++		 */
++		return 0;
++	case PERF_DEQUEUE:
++	case PERF_VSYNC:
++	case PERF_TOUCH:
++	case PERF_SWAP_BUFFER:
++	case PERF_QUEUE_CONNECT:
++	case PERF_BQID:
++		return 0;
++	}
++
++	return -ENOTTY;
++}
++
++#ifdef CONFIG_COMPAT
++static long perf_compat_ioctl(struct file *file, unsigned int cmd,
++			      unsigned long arg)
++{
++	return perf_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
++}
++#endif
++
++static const struct file_operations perf_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = perf_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl = perf_compat_ioctl,
++#endif
++	.llseek = noop_llseek,
++};
++
++static int status_show(struct seq_file *m, void *v)
++{
++	u64 now = ktime_get_ns();
++	int i, j;
++
++	mutex_lock(&lock);
++	for (i = 0; i < MAX_RENDERS; i++) {
++		struct render *r = &renders[i];
++
++		if (!r->thread[0].task)
++			continue;
++		seq_printf(m, "render %d: %s, last frame %llu ms ago, target %llu us\n",
++			   i, r->ui ? "app" : "game",
++			   div_u64(now - r->last, NSEC_PER_MSEC),
++			   div_u64(r->target, NSEC_PER_USEC));
++		seq_printf(m, "  frames %lu, late with the CPU busy %lu, rescues %lu\n",
++			   r->frames, r->missed, r->rescues);
++		for (j = 0; j < MAX_THREADS; j++) {
++			struct frame_thread *t = &r->thread[j];
++
++			if (t->task)
++				seq_printf(m, "  %6d %-16s busy %3u%%  util %4u  need %4u  now %4u\n",
++					   t->task->pid, t->task->comm, t->busy,
++					   thread_util(t->task), t->need,
++					   t->task->frame_util_min);
++		}
++	}
++	mutex_unlock(&lock);
++
++	return 0;
++}
++
++int frame_boost_init(struct proc_dir_entry *parent)
++{
++	int i;
++
++	wq = alloc_workqueue("frame_boost", WQ_HIGHPRI | WQ_UNBOUND, 0);
++	if (!wq)
++		return -ENOMEM;
++
++	INIT_DELAYED_WORK(&scan.work, scan_fn);
++	for (i = 0; i < MAX_RENDERS; i++) {
++		hrtimer_init(&renders[i].timer, CLOCK_MONOTONIC,
++			     HRTIMER_MODE_REL);
++		renders[i].timer.function = render_timer;
++		INIT_WORK(&renders[i].work, render_late);
++	}
++
++	if (!proc_create_single("frame_boost", 0400, parent, status_show) ||
++	    !proc_create("perf_ioctl", 0444, parent, &perf_fops)) {
++		pr_err("no nodes\n");
++		return -ENOMEM;
++	}
++
++	return 0;
++}
+diff --git a/drivers/misc/mediatek/performance/include/boost_ctrl.h b/drivers/misc/mediatek/performance/include/boost_ctrl.h
+index 84c1d67b1..56cc40804 100644
+--- a/drivers/misc/mediatek/performance/include/boost_ctrl.h
++++ b/drivers/misc/mediatek/performance/include/boost_ctrl.h
+@@ -22,4 +22,14 @@ int get_max_clstr_cap(void);
+ int legacy_hints_init(struct proc_dir_entry *parent);
+ int legacy_hints_set_touch(int pct);
+ 
++/*frames of the app on screen*/
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++int frame_boost_init(struct proc_dir_entry *parent);
++#else
++static inline int frame_boost_init(struct proc_dir_entry *parent)
++{
++	return 0;
++}
++#endif
++
+ #endif /* _BOOST_CTRL_H */
+diff --git a/drivers/misc/mediatek/performance/perfmgr_main.c b/drivers/misc/mediatek/performance/perfmgr_main.c
+index dc6a7c091..cd395843e 100644
+--- a/drivers/misc/mediatek/performance/perfmgr_main.c
++++ b/drivers/misc/mediatek/performance/perfmgr_main.c
+@@ -78,6 +78,7 @@ static int __init init_perfmgr(void)
+ 
+ 	init_boostctrl(perfmgr_root);
+ 	init_gaming_mode(perfmgr_root);
++	frame_boost_init(perfmgr_root);
+ 
+ 	return 0;
+ }
+-- 
+2.43.0
+
