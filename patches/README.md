@@ -243,8 +243,8 @@ estropear datos: no se incluye sin poder probarlo antes.
 ## Supreme-OneUI: solo en esta rama (parches 0901 y siguientes)
 
 Esta rama (`claude/supreme-oneui`) es la general más lo que solo usa One UI. Para
-AOSP y HyperOS es mejor la general. **Compilado y revisado, pero aún sin probar
-en un teléfono.**
+AOSP y HyperOS es mejor la general. Probado en un teléfono con One UI 9: arranca
+y los cuatro módulos de Freecess conectan (falta usarlo varios días).
 
 **0901, *Freecess*.** Es el congelador de apps en segundo plano de Samsung. Al
 arrancar, `system_server` pregunta al kernel por netlink (protocolo 31 en
