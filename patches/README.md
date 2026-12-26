@@ -203,8 +203,8 @@ que cambiar los dos.
 
 Desde aquí el kernel se llama **Supreme** (`4.19.325-cip137-st21-Supreme+`) y
 hay un solo zip para AOSP y ports. Lo exclusivo de One UI va en la rama
-`claude/supreme-oneui`. La versión de One UI con los parches 0059-0064 arranca
-en One UI 9. El 0065 y la versión general están **sin probar en un teléfono**.
+`claude/supreme-oneui`. La versión de One UI está probada en un teléfono con
+One UI 9; la general está **sin probar en un teléfono**.
 
 - **0059, refuerzo al tocar.** El 4.14 mantiene un mínimo de CPU mientras se
   toca la pantalla. Este kernel solo tenía los avisos del servicio de energía,
@@ -228,8 +228,10 @@ en One UI 9. El 0065 y la versión general están **sin probar en un teléfono**
   estaba activo. Un hilo que llenaba un A55 no salía de ahí, porque el reparto
   entre grupos de núcleos no se abre hasta que se llena el grupo entero; y con
   el sistema cargado se elegía el núcleo al revés (lo ligero a los grandes y lo
-  pesado a los pequeños). El 4.14 no tenía ninguno de los dos problemas. Puede
-  gastar algo más con carga alta: está por medir.
+  pesado a los pequeños). El 4.14 no tenía ninguno de los dos problemas. Con el
+  parche, en el mismo teléfono y la misma prueba: 72 % en los A76, tirones del
+  16,4 % al 5,9 % y fotograma típico de 48 a 32 ms. Puede gastar algo más con
+  carga alta: está por medir.
 
 Para comprobar que Android los usa: `dumpsys activity | grep -i compact` (los
 contadores suben al pasar apps al fondo) y `logcat -b all | grep "was reaped"`.
