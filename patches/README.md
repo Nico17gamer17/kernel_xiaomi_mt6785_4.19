@@ -199,7 +199,7 @@ Al empaquetar: el bootloader usa el árbol de dispositivos de la cabecera de
 `boot`, que sale del archivo `dtb` del zip y no del que va pegado a la imagen. Hay
 que cambiar los dos.
 
-## Supreme Kernel (parches 0059-0065)
+## Supreme Kernel (parches 0059-0067)
 
 Desde aquí el kernel se llama **Supreme** (`4.19.325-cip137-st21-Supreme+`) y
 hay un solo zip para AOSP y ports. Lo exclusivo de One UI va en la rama
@@ -232,6 +232,23 @@ One UI 9; la general está **sin probar en un teléfono**.
   parche, en el mismo teléfono y la misma prueba: 72 % en los A76, tirones del
   16,4 % al 5,9 % y fotograma típico de 48 a 32 ms. Puede gastar algo más con
   carga alta: está por medir.
+- **0066 y 0067, control por fotograma.** Las ROM hechas para MediaTek avisan al
+  kernel, por `/proc/perfmgr/perf_ioctl`, de cada fotograma que entrega una app;
+  aquí ese archivo no existía y los avisos se perdían. FPSGO, que los usa en el
+  4.14, no se puede portar: lo que calcula cuánto cuesta un fotograma es un
+  módulo cerrado para aquel kernel, y sin él el resto nunca sube nada. Este
+  control es nuestro y más sencillo: mantiene un mínimo de CPU solo para los
+  hilos que hacen los fotogramas de la app en pantalla, lo sube si no llegan a
+  tiempo con la CPU ocupada (no si frena la GPU o el propio juego) y va al
+  máximo mientras un fotograma atrasado sigue en marcha, 100 ms como mucho. Se
+  quita solo a los 250 ms del último fotograma y nunca baja de lo que elegiría
+  el sistema. En el modo batería de Kprofiles no actúa.
+  - Apagar: `echo 0 > /sys/module/frame_boost/parameters/enabled`. También
+    `headroom_pct` (20) y `rescue_pct` (100).
+  - Ver qué hace: `cat /proc/perfmgr/frame_boost`.
+  - En ROM que no mandan los avisos (lo normal en AOSP) no hace nada.
+  - **Sin medir todavía en un teléfono**: solo se ha probado su lógica con
+    tareas simuladas.
 
 Para comprobar que Android los usa: `dumpsys activity | grep -i compact` (los
 contadores suben al pasar apps al fondo) y `logcat -b all | grep "was reaped"`.

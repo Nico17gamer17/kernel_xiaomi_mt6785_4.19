@@ -1,0 +1,155 @@
+From d9679f850cfe55d49c31a30dc36d45282143ef01 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 19:32:49 +0000
+Subject: [PATCH 66/67] sched/uclamp: Add a per task minimum for users inside
+ the kernel
+
+schedtune_set_hint() raises the minimum utilization of a whole group. Add
+the same for a single task, sched_set_frame_util(), for code that knows
+which threads are in a hurry. It is combined with the minimum of the
+groups of the task, the maximum clamps still win, and what the system set
+with sched_setattr() is not touched. A running task speeds up its CPU at
+once instead of at the next tick. Children do not inherit it.
+
+schedtune_task_in_group() tells whether a task is in a group by its name,
+in the cpu controller or in the schedtune one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ include/linux/sched.h           |  4 ++++
+ include/linux/sched/schedtune.h |  4 ++++
+ kernel/sched/core.c             | 36 +++++++++++++++++++++++++++++++++
+ kernel/sched/stune_uclamp.c     | 30 ++++++++++++++++++++++++++-
+ 4 files changed, 73 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 4d36fca7c..7b1fe8d29 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -731,6 +731,10 @@ struct task_struct {
+ 	struct uclamp_se		uclamp_req[UCLAMP_CNT];
+ 	/* Effective clamp values used for a scheduling entity */
+ 	struct uclamp_se		uclamp[UCLAMP_CNT];
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++	/* Minimum from sched_set_frame_util() */
++	unsigned int			frame_util_min;
++#endif
+ #endif
+ 
+ #ifdef CONFIG_PREEMPT_NOTIFIERS
+diff --git a/include/linux/sched/schedtune.h b/include/linux/sched/schedtune.h
+index 33c100c46..bd12a9ee6 100644
+--- a/include/linux/sched/schedtune.h
++++ b/include/linux/sched/schedtune.h
+@@ -4,8 +4,12 @@
+ 
+ #include <linux/errno.h>
+ 
++struct task_struct;
++
+ #ifdef CONFIG_UCLAMP_SCHEDTUNE
+ int schedtune_set_hint(const char *group, int pct);
++bool schedtune_task_in_group(struct task_struct *p, const char *group);
++void sched_set_frame_util(struct task_struct *p, unsigned int util_min);
+ #else
+ static inline int schedtune_set_hint(const char *group, int pct)
+ {
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 67962ce06..0994767da 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -1127,6 +1127,39 @@ void uclamp_update_active(struct task_struct *p)
+ 	task_rq_unlock(rq, p, &rf);
+ }
+ 
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++/**
++ * sched_set_frame_util - minimum utilization of one task, from the kernel
++ * @p: the task; the caller holds a reference
++ * @util_min: 0..SCHED_CAPACITY_SCALE, 0 for none
++ *
++ * Combined with the minimum of its groups, see schedtune_util_min(); what the
++ * system set with sched_setattr() is not touched. If the task is running, the
++ * CPU speeds up now instead of at the next tick. May sleep.
++ */
++void sched_set_frame_util(struct task_struct *p, unsigned int util_min)
++{
++	unsigned int old = READ_ONCE(p->frame_util_min);
++	struct rq_flags rf;
++	struct rq *rq;
++
++	if (util_min == old)
++		return;
++
++	if (!uclamp_is_used())
++		static_branch_enable(&sched_uclamp_used);
++
++	rq = task_rq_lock(p, &rf);
++	WRITE_ONCE(p->frame_util_min, util_min);
++	uclamp_rq_reinc_id(rq, p, UCLAMP_MIN);
++	if (util_min > old && task_running(rq, p)) {
++		update_rq_clock(rq);
++		cpufreq_update_util(rq, 0);
++	}
++	task_rq_unlock(rq, p, &rf);
++}
++#endif
++
+ #ifdef CONFIG_UCLAMP_TASK_GROUP
+ static inline void
+ uclamp_update_active_tasks(struct cgroup_subsys_state *css)
+@@ -1290,6 +1323,9 @@ static void uclamp_fork(struct task_struct *p)
+ 
+ 	for_each_clamp_id(clamp_id)
+ 		p->uclamp[clamp_id].active = false;
++#ifdef CONFIG_UCLAMP_SCHEDTUNE
++	p->frame_util_min = 0;
++#endif
+ 
+ 	if (likely(!p->sched_reset_on_fork))
+ 		return;
+diff --git a/kernel/sched/stune_uclamp.c b/kernel/sched/stune_uclamp.c
+index 4a4636702..292449c3c 100644
+--- a/kernel/sched/stune_uclamp.c
++++ b/kernel/sched/stune_uclamp.c
+@@ -46,7 +46,35 @@ unsigned int schedtune_util_min(struct task_struct *p)
+ 	util_min = st ? READ_ONCE(st->util_min) : 0;
+ 	rcu_read_unlock();
+ 
+-	return max(util_min, READ_ONCE(task_group(p)->uclamp_hint));
++	util_min = max(util_min, READ_ONCE(task_group(p)->uclamp_hint));
++
++	return max(util_min, READ_ONCE(p->frame_util_min));
++}
++
++static bool css_in_group(struct cgroup_subsys_state *css, const char *group)
++{
++	char name[32];
++
++	for (; css && css->parent; css = css->parent) {
++		cgroup_name(css->cgroup, name, sizeof(name));
++		if (!strcmp(name, group))
++			return true;
++	}
++
++	return false;
++}
++
++/* Is @p in @group, or below it, in this controller or in the cpu one? */
++bool schedtune_task_in_group(struct task_struct *p, const char *group)
++{
++	bool ret;
++
++	rcu_read_lock();
++	ret = css_in_group(task_css(p, cpu_cgrp_id), group) ||
++	      css_in_group(task_css(p, schedtune_cgrp_id), group);
++	rcu_read_unlock();
++
++	return ret;
+ }
+ 
+ bool schedtune_latency_sensitive(struct task_struct *p)
+-- 
+2.43.0
+
