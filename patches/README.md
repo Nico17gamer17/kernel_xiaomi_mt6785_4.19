@@ -188,8 +188,9 @@ que la ROM pide con lo que da su kernel (4.14.357-Ultima) y lo que da este:
 Lo que falló fueron los módulos de KernelSU: ninguno arrancaba. KernelSU añade sus órdenes al final de `init.rc` mientras `init` lo
 lee. En la `libbase.so` de Android 17, `ReadFdToString()` pide `st_size` a
 `fstat()` y para al llegar a esos bytes; antes leía hasta el final del archivo.
-El parche 0058 suma esas órdenes al tamaño. Vale para cualquier ROM con
-Android 17, también para HyperOS 4. **Aún no se ha probado en un teléfono.**
+El parche 0058 suma esas órdenes al tamaño. Confirmado en un teléfono con esta
+ROM, la app KernelSU v3.3.2 y el módulo `mtk_imei`. HyperOS 4 también es Android
+17 y debería ir igual, pero ahí no se ha probado.
 
 El instalador de esa ROM escribe además el preloader, `lk`, la TEE, el módem,
 `dtbo`, `vbmeta` y el recovery.

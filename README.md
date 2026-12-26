@@ -34,8 +34,8 @@ all of it.
 > One UI 9 port v24 (Android 17): everything that ROM needs from its 4.14
 > kernel was compared with this one and only optional performance nodes are
 > missing. It boots on a phone, but KernelSU modules did not start: `init` of
-> Android 17 reads `init.rc` in a new way. Patch 0058 fixes that; it has not
-> been tried on a phone yet.
+> Android 17 reads `init.rc` in a new way. Patch 0058 fixes that, and a phone
+> with this ROM now runs its module.
 
 > ❗ **Root manager: the official KernelSU app, v3.3.2.**
 > `ksud` loads no module unless the app and the kernel speak the same protocol
