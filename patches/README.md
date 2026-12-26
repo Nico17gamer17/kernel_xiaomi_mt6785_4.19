@@ -233,6 +233,34 @@ porque `get_swappiness()` usa una variable que no existe. Son unas 2700 líneas
 en la parte del kernel que decide qué memoria se tira, y un error ahí puede
 estropear datos: no se incluye sin poder probarlo antes.
 
+## Supreme-OneUI: solo en esta rama (parches 0901 y siguientes)
+
+Esta rama (`claude/supreme-oneui`) es la general más lo que solo usa One UI. Para
+AOSP y HyperOS es mejor la general. **Compilado y revisado, pero aún sin probar
+en un teléfono.**
+
+**0901, *Freecess*.** Es el congelador de apps en segundo plano de Samsung. Al
+arrancar, `system_server` pregunta al kernel por netlink (protocolo 31 en
+MediaTek) y monta el congelador de cgroup v1 con el nombre `sfreezer`. Aquí no
+respondía nadie y el montaje fallaba, así que One UI lo dejaba apagado. El
+kernel avisa a One UI cuando una app congelada recibe una llamada binder, una
+señal o un paquete TCP, para que la descongele a tiempo. Sale del 4.19 del
+Galaxy A13 (SM-A137F), con comprobaciones de tamaño y permiso añadidas y sin
+trabajo por paquete cuando no se vigila a nadie.
+
+Para comprobarlo (root): `dmesg | grep freecess` tiene que enseñar cuatro líneas
+`module N: port ...`, y `ls /dev/freezer` las carpetas `frozen`, `olaf` y
+`abnormal`. Si alguna app deja de recibir avisos o se queda parada al volver a
+ella, vuelve a la general: es la única diferencia entre las dos.
+
+Lo que se miró y no se incluye:
+
+- *SchedAssist*: es de OPPO/OnePlus (ColorOS), One UI no lo usa.
+- *Input Booster* de Samsung: no se vio que la ROM lo llame; el parche 0059 hace
+  ese trabajo.
+- `ssg` (planificador de disco de Samsung): la ROM lo pide, pero no se encontró
+  su código para 4.19. Se queda con el planificador actual.
+
 ## Nodos `/proc/perfmgr/*` (parche 0022): funcionales vs almacén
 
 POX reparte los helpers de estos nodos por sus propios drivers de

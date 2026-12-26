@@ -103,7 +103,7 @@ jobs:
             $DEFCONFIG $FRAGMENT
           REQUIRED="CONFIG_KPROFILES=y CONFIG_AUTO_KPROFILES_FB=y CONFIG_MTK_DUAL_CHARGER_SUPPORT=y"
           # POX ports + pox-imei-fixer kernel side
-          REQUIRED="$REQUIRED CONFIG_POX_MD_PATCHER=m CONFIG_F2FS_FS_COMPRESSION=y CONFIG_BTRFS_FS=y"
+          REQUIRED="$REQUIRED CONFIG_POX_MD_PATCHER=m CONFIG_F2FS_FS_COMPRESSION=y CONFIG_BTRFS_FS=y CONFIG_SAMSUNG_FREECESS=y"
           if [ "$ROOT" = ksu ]; then
             REQUIRED="$REQUIRED CONFIG_KSU=y CONFIG_KSU_SYSCALL_TABLE_HOOK=y"
           fi
@@ -147,7 +147,7 @@ jobs:
           ## osm0sis @ xda-developers
           ## begonia (Redmi Note 8 Pro) 4.19 kernel-only installer
           properties() { '
-          kernel.string=Supreme Kernel 4.19 for begonia (AOSP and ports)
+          kernel.string=Supreme Kernel 4.19 for begonia (One UI 9)
           do.devicecheck=1
           do.modules=0
           do.systemless=0
@@ -192,7 +192,7 @@ jobs:
           # Not flashed: md_patcher for pox-imei-fixer, matching this kernel.
           mkdir -p pox-imei-fixer
           cp "$GITHUB_WORKSPACE"/imei/md_patcher-*.ko pox-imei-fixer/
-          NAME="Supreme-419-begonia-${ROOT}-$(date +%Y%m%d-%H%M)-${GITHUB_SHA::7}"
+          NAME="Supreme-OneUI-419-begonia-${ROOT}-$(date +%Y%m%d-%H%M)-${GITHUB_SHA::7}"
           zip -r9 "$GITHUB_WORKSPACE/$NAME.zip" .
           echo "ZIP_NAME=$NAME" >> "$GITHUB_ENV"
 

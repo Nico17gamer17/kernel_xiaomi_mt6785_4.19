@@ -1,0 +1,813 @@
+From 0073d0e25e14a5fd32cf3c26bf8051c3be5176a6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 16:01:14 +0000
+Subject: [PATCH 901/902] freecess: Add the freezer of background apps of One
+ UI
+
+One UI freezes the apps in the background with the freezer of cgroup v1
+and depends on the kernel to know when a frozen app is needed: binder
+calls, signals and network packets. At boot it asks the kernel through
+netlink (protocol 31 on MediaTek), and as nobody answered here, it turned
+the feature off. The mount of the freezer failed too, because One UI names
+the controller "sfreezer".
+
+Port of the driver of the Galaxy A13 (4.19, SM-A137F), with some changes:
+ - only system_server (uid 1000) is listened to
+ - the interface name is read from the caller with a bound on both sides
+ - no hooks on outgoing packets, which did nothing
+ - no list to walk on each packet while no uid is being watched
+
+"sfreezer" is only another name to mount the v1 freezer: One UI looks for
+":freezer:/frozen" in /proc/PID/cgroup.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GpL7sVTEGWc6fVyULbLUkY
+---
+ arch/arm64/configs/vendor/begonia.config |   3 +
+ drivers/android/binder.c                 | 129 +++++++++++++++
+ drivers/android/binder_alloc.c           |  15 ++
+ drivers/staging/android/Kconfig          |  12 ++
+ drivers/staging/android/Makefile         |   1 +
+ drivers/staging/android/freecess.c       | 201 +++++++++++++++++++++++
+ drivers/staging/android/freecess_pkg.c   | 159 ++++++++++++++++++
+ include/linux/freecess.h                 |  82 +++++++++
+ include/uapi/linux/netlink.h             |   2 +
+ kernel/cgroup/cgroup-v1.c                |   9 +
+ kernel/signal.c                          |  11 ++
+ 11 files changed, 624 insertions(+)
+ create mode 100644 drivers/staging/android/freecess.c
+ create mode 100644 drivers/staging/android/freecess_pkg.c
+ create mode 100644 include/linux/freecess.h
+
+diff --git a/arch/arm64/configs/vendor/begonia.config b/arch/arm64/configs/vendor/begonia.config
+index dd18fa097..5d89671da 100644
+--- a/arch/arm64/configs/vendor/begonia.config
++++ b/arch/arm64/configs/vendor/begonia.config
+@@ -182,3 +182,6 @@ CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
+ # Android 16 and 17 (HyperOS 4): netbpfload and netd require the BPF of 5.4 / 5.10
+ CONFIG_ANDROID_BPF_UNAME=y
+ CONFIG_ANDROID_BPF_UNAME_RELEASE="5.10.249"
++
++# One UI: freeze the apps in the background
++CONFIG_SAMSUNG_FREECESS=y
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index 8ff2b692d..7f5592b9d 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -76,6 +76,7 @@
+ #include <uapi/linux/android/binder.h>
+ #include <uapi/linux/android/binderfs.h>
+ #include <uapi/linux/sched/types.h>
++#include <linux/freecess.h>
+ 
+ #include <asm/cacheflush.h>
+ 
+@@ -3071,6 +3072,63 @@ static struct binder_node *binder_get_node_refs_for_txn(
+ 	return target_node;
+ }
+ 
++#ifdef CONFIG_SAMSUNG_FREECESS
++/* Is this transaction for an app that the system has frozen? */
++static bool freecess_target_frozen(struct binder_proc *proc,
++				   struct binder_proc *target_proc)
++{
++	return proc->pid != target_proc->pid &&
++	       task_euid(target_proc->tsk).val > UID_MIN_VALUE &&
++	       thread_group_is_frozen(target_proc->tsk);
++}
++
++/*
++ * One way calls also carry the name of the interface, so that the framework
++ * can choose which ones wake up the app. It is after 8 (P), 12 (Q) or 16 (R
++ * and later) bytes, in UTF-16: only the lower byte is sent.
++ */
++static void freecess_async_binder_report(struct binder_proc *proc,
++					 struct binder_proc *target_proc,
++					 struct binder_transaction_data *tr)
++{
++	char raw[INTERFACETOKEN_BUFF_SIZE] = {0};
++	char name[INTERFACETOKEN_BUFF_SIZE] = {0};
++	int version = READ_ONCE(freecess_fw_version);
++	size_t skip = version == 0 ? 8 : version == 1 ? 12 : 16;
++	size_t i, j;
++
++	if (!(tr->flags & TF_ONE_WAY) || tr->data_size <= skip ||
++	    !freecess_target_frozen(proc, target_proc))
++		return;
++
++	if (!copy_from_user(raw,
++			    (const void __user *)(uintptr_t)tr->data.ptr.buffer,
++			    min_t(binder_size_t, tr->data_size, sizeof(raw))))
++		for (i = 0, j = skip; j < sizeof(raw) && raw[j]; i++, j += 2)
++			name[i] = raw[j];
++
++	binder_report(target_proc->tsk, tr->code, name, TF_ONE_WAY);
++}
++
++static void freecess_sync_binder_report(struct binder_proc *proc,
++					struct binder_proc *target_proc,
++					struct binder_transaction_data *tr)
++{
++	if (!(tr->flags & TF_ONE_WAY) &&
++	    freecess_target_frozen(proc, target_proc))
++		binder_report(target_proc->tsk, 0, "sync_binder", 0);
++}
++#else
++static inline void
++freecess_async_binder_report(struct binder_proc *proc,
++			     struct binder_proc *target_proc,
++			     struct binder_transaction_data *tr) { }
++static inline void
++freecess_sync_binder_report(struct binder_proc *proc,
++			    struct binder_proc *target_proc,
++			    struct binder_transaction_data *tr) { }
++#endif
++
+ static void binder_transaction(struct binder_proc *proc,
+ 			       struct binder_thread *thread,
+ 			       struct binder_transaction_data *tr, int reply,
+@@ -3214,6 +3272,7 @@ static void binder_transaction(struct binder_proc *proc,
+ 			goto err_dead_binder;
+ 		}
+ 		e->to_node = target_node->debug_id;
++		freecess_sync_binder_report(proc, target_proc, tr);
+ 		if (security_binder_transaction(proc->cred,
+ 						target_proc->cred) < 0) {
+ 			return_error = BR_FAILED_REPLY;
+@@ -3446,6 +3505,8 @@ static void binder_transaction(struct binder_proc *proc,
+ 		return_error_line = __LINE__;
+ 		goto err_bad_offset;
+ 	}
++	if (!reply)
++		freecess_async_binder_report(proc, target_proc, tr);
+ 	off_start_offset = ALIGN(tr->data_size, sizeof(void *));
+ 	buffer_offset = off_start_offset;
+ 	off_end_offset = off_start_offset + tr->offsets_size;
+@@ -6008,6 +6069,74 @@ static void print_binder_thread_ilocked(struct seq_file *m,
+ 		m->count = start_pos;
+ }
+ 
++#ifdef CONFIG_SAMSUNG_FREECESS
++/* Work that must not wait until the app is thawed. */
++static bool freecess_work_pending_ilocked(struct list_head *list)
++{
++	struct binder_transaction *t;
++	struct binder_work *w;
++
++	list_for_each_entry(w, list, entry) {
++		switch (w->type) {
++		case BINDER_WORK_TRANSACTION:
++			t = container_of(w, struct binder_transaction, work);
++			if (!(t->flags & TF_ONE_WAY))
++				return true;
++			break;
++		case BINDER_WORK_TRANSACTION_COMPLETE:
++		case BINDER_WORK_TRANSACTION_ONEWAY_SPAM_SUSPECT:
++		case BINDER_WORK_NODE:
++			break;
++		default:
++			return true;
++		}
++	}
++
++	return false;
++}
++
++/* Why this process should not stay frozen, or NULL. */
++static const char *freecess_proc_busy(struct binder_proc *proc)
++{
++	const char *reason = NULL;
++	struct binder_thread *thread;
++	struct binder_transaction *t;
++	struct rb_node *n;
++
++	binder_inner_proc_lock(proc);
++	for (n = rb_first(&proc->threads); n && !reason; n = rb_next(n)) {
++		thread = rb_entry(n, struct binder_thread, rb_node);
++		t = thread->transaction_stack;
++		if (freecess_work_pending_ilocked(&thread->todo))
++			reason = "thread";
++		else if (t && t->to_thread == thread)
++			reason = "transaction_stack";
++	}
++	if (!reason && freecess_work_pending_ilocked(&proc->todo))
++		reason = "proc";
++	binder_inner_proc_unlock(proc);
++
++	return reason;
++}
++
++/* The framework asks for this check right after freezing an app. */
++void binders_in_transcation(int uid)
++{
++	struct binder_proc *proc;
++	const char *reason;
++
++	mutex_lock(&binder_procs_lock);
++	hlist_for_each_entry(proc, &binder_procs, proc_node) {
++		if (task_euid(proc->tsk).val != uid)
++			continue;
++		reason = freecess_proc_busy(proc);
++		if (reason)
++			cfb_report(uid, reason);
++	}
++	mutex_unlock(&binder_procs_lock);
++}
++#endif
++
+ static void print_binder_node_nilocked(struct seq_file *m,
+ 				       struct binder_node *node)
+ {
+diff --git a/drivers/android/binder_alloc.c b/drivers/android/binder_alloc.c
+index f0a8ea8a6..0d81a382e 100644
+--- a/drivers/android/binder_alloc.c
++++ b/drivers/android/binder_alloc.c
+@@ -31,6 +31,7 @@
+ #include <asm/cacheflush.h>
+ #include <linux/uaccess.h>
+ #include <linux/highmem.h>
++#include <linux/freecess.h>
+ #include "binder_alloc.h"
+ #include "binder_trace.h"
+ 
+@@ -434,6 +435,20 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
+ 	/* Pad 0-size buffers so they get assigned unique addresses */
+ 	size = max(size, sizeof(void *));
+ 
++#ifdef CONFIG_SAMSUNG_FREECESS
++	/* A frozen app does not free its buffers: ask for it in time. */
++	if (is_async && (alloc->free_async_space < 3 * size ||
++			 alloc->free_async_space < alloc->buffer_size / 4)) {
++		struct task_struct *p;
++
++		rcu_read_lock();
++		p = find_task_by_pid_ns(alloc->pid, &init_pid_ns);
++		if (p && thread_group_is_frozen(p))
++			binder_report(p, -1, "free_buffer_full", is_async);
++		rcu_read_unlock();
++	}
++#endif
++
+ 	if (is_async && alloc->free_async_space < size) {
+ 		binder_alloc_debug(BINDER_DEBUG_BUFFER_ALLOC,
+ 			     "%d: binder_alloc_buf size %zd failed, no async space left\n",
+diff --git a/drivers/staging/android/Kconfig b/drivers/staging/android/Kconfig
+index 55115b1cc..435caf469 100644
+--- a/drivers/staging/android/Kconfig
++++ b/drivers/staging/android/Kconfig
+@@ -25,6 +25,18 @@ config DEBUG_KINFO
+ 	   - UTS_RELEASE
+ 	   - BUILD_INFO(ro.build.fingerprint)
+ 
++config SAMSUNG_FREECESS
++	bool "Freecess, the freezer of apps of One UI"
++	depends on ANDROID_BINDER_IPC && CGROUP_FREEZER
++	depends on NET && NETFILTER && INET && IPV6=y
++	default n
++	help
++	  The framework of One UI freezes the apps in the background with the
++	  freezer of cgroup v1 (mounted as "sfreezer") and needs the kernel to
++	  tell it when a frozen app gets a binder call, a signal or a network
++	  packet. It asks for this at boot, and does not freeze anything in
++	  this way when nobody answers. Other systems do not use it.
++
+ config ANDROID_VSOC
+ 	tristate "Android Virtual SoC support"
+ 	default n
+diff --git a/drivers/staging/android/Makefile b/drivers/staging/android/Makefile
+index 48d346716..fe1a7aa98 100644
+--- a/drivers/staging/android/Makefile
++++ b/drivers/staging/android/Makefile
+@@ -6,6 +6,7 @@ obj-$(CONFIG_ASHMEM)			+= ashmem.o
+ obj-$(CONFIG_ANDROID_VSOC)		+= vsoc.o
+ obj-$(CONFIG_ANDROID_INTF_ALARM_DEV)	+= alarm-dev.o
+ obj-$(CONFIG_DEBUG_KINFO)		+= debug_kinfo.o
++obj-$(CONFIG_SAMSUNG_FREECESS)		+= freecess.o freecess_pkg.o
+ 
+ ## once CONFIG_MTK_ION is set as y, means this project
+ ##     will use MTK_ION, NOT aosp ION.
+diff --git a/drivers/staging/android/freecess.c b/drivers/staging/android/freecess.c
+new file mode 100644
+index 000000000..45a78c843
+--- /dev/null
++++ b/drivers/staging/android/freecess.c
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Freecess: tells the framework of One UI when a frozen app is needed
++ *
++ * One UI freezes the apps in the background with the freezer of cgroup v1.
++ * Such an app cannot answer binder calls, die or take data from the network
++ * until it is thawed, so the kernel reports these events to system_server
++ * through netlink and the framework thaws it. Without an answer from the
++ * kernel at boot the framework turns the whole feature off.
++ *
++ * From the 4.19 kernel of the Galaxy A13.
++ * Copyright (c) Samsung Technologies Co., Ltd. 2001-2017. All rights reserved.
++ * Author: chao.gu@samsung.com
++ */
++#define pr_fmt(fmt) "freecess: " fmt
++
++#include <linux/cred.h>
++#include <linux/freecess.h>
++#include <linux/freezer.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/netlink.h>
++#include <linux/sched/signal.h>
++#include <linux/skbuff.h>
++#include <net/net_namespace.h>
++#include <net/netlink.h>
++#include <net/sock.h>
++
++/* android.os.Process.SYSTEM_UID */
++#define SYSTEM_UID	1000
++
++static struct sock *freecess_sock;
++static atomic_t bind_port[MOD_END];
++static freecess_hook recv_hooks[MOD_END];
++static pid_t last_kill_pid = -1;
++
++/* Android version of the framework, see freecess_async_binder_report() */
++int freecess_fw_version;
++
++int thread_group_is_frozen(struct task_struct *task)
++{
++	struct task_struct *leader = task->group_leader;
++
++	return freezing(leader) || frozen(leader);
++}
++
++static int freecess_send(int type, int mod,
++			 const struct kfreecess_msg_data *data)
++{
++	int port = atomic_read(&bind_port[mod]);
++	struct kfreecess_msg_data *payload;
++	struct nlmsghdr *nlh;
++	struct sk_buff *skb;
++	int ret;
++
++	if (!freecess_sock || !port)
++		return -ENOTCONN;
++
++	skb = nlmsg_new(sizeof(*payload), GFP_ATOMIC);
++	if (!skb)
++		return -ENOMEM;
++
++	nlh = nlmsg_put(skb, 0, 0, 0, sizeof(*payload), 0);
++	if (!nlh) {
++		kfree_skb(skb);
++		return -EMSGSIZE;
++	}
++
++	payload = nlmsg_data(nlh);
++	if (data)
++		*payload = *data;
++	else
++		memset(payload, 0, sizeof(*payload));
++	payload->type = type;
++	payload->mod = mod;
++	payload->src_portid = KERNEL_ID_NETLINK;
++	payload->dst_portid = port;
++	payload->version = FREECESS_PACK_VERSION(FREECESS_KERNEL_VERSION);
++
++	ret = nlmsg_unicast(freecess_sock, skb, port);
++	if (ret < 0)
++		pr_warn_ratelimited("module %d: %d\n", mod, ret);
++
++	return ret;
++}
++
++int sig_report(struct task_struct *p, bool report_pid)
++{
++	struct kfreecess_msg_data data = { };
++	pid_t pid = task_tgid_nr(p);
++
++	/* every thread of a group gets the same signal: one report is enough */
++	if (!thread_group_is_frozen(p) || pid == READ_ONCE(last_kill_pid))
++		return 0;
++	WRITE_ONCE(last_kill_pid, pid);
++
++	data.target_uid = task_uid(p).val;
++	data.flag = report_pid ? pid : 0;
++
++	return freecess_send(MSG_TO_USER, MOD_SIG, &data);
++}
++
++int binder_report(struct task_struct *p, int code, const char *str, int flag)
++{
++	struct kfreecess_msg_data data = { };
++
++	data.target_uid = task_uid(p).val;
++	data.flag = flag;
++	data.code = code;
++	data.pkg_info.cmd = p->pid;
++	strlcpy(data.rpcname, str, sizeof(data.rpcname));
++
++	return freecess_send(MSG_TO_USER, MOD_BINDER, &data);
++}
++
++int pkg_report(int target_uid)
++{
++	struct kfreecess_msg_data data = { };
++
++	data.target_uid = target_uid;
++	data.pkg_info.uid = target_uid;
++
++	return freecess_send(MSG_TO_USER, MOD_PKG, &data);
++}
++
++int cfb_report(int target_uid, const char *reason)
++{
++	struct kfreecess_msg_data data = { };
++
++	pr_debug("uid %d is busy: %s\n", target_uid, reason);
++	data.target_uid = target_uid;
++
++	return freecess_send(MSG_TO_USER, MOD_CFB, &data);
++}
++
++static void freecess_recv(struct sk_buff *skb)
++{
++	struct nlmsghdr *nlh = nlmsg_hdr(skb);
++	struct kfreecess_msg_data *payload;
++	freecess_hook hook;
++
++	/* only system_server is on the other side */
++	if (from_kuid(&init_user_ns, NETLINK_CREDS(skb)->uid) != SYSTEM_UID)
++		return;
++
++	if (skb->len < nlmsg_total_size(sizeof(*payload)) ||
++	    !nlmsg_ok(nlh, skb->len) || nlmsg_len(nlh) < sizeof(*payload))
++		return;
++
++	payload = nlmsg_data(nlh);
++	if (payload->src_portid <= 0 ||
++	    payload->dst_portid != KERNEL_ID_NETLINK ||
++	    payload->mod <= MOD_NOOP || payload->mod >= MOD_END)
++		return;
++
++	switch (payload->type) {
++	case LOOPBACK_MSG:
++		/* one per module at boot: remember who listens and answer */
++		atomic_set(&bind_port[payload->mod], payload->src_portid);
++		WRITE_ONCE(freecess_fw_version,
++			   FREECESS_PEER_VERSION(payload->version));
++		pr_info("module %d: port %d, version %#x\n", payload->mod,
++			payload->src_portid, payload->version);
++		freecess_send(LOOPBACK_MSG, payload->mod, NULL);
++		break;
++	case MSG_TO_KERN:
++		hook = recv_hooks[payload->mod];
++		if (hook)
++			hook(payload, sizeof(*payload));
++		break;
++	}
++}
++
++int register_kfreecess_hook(int mod, freecess_hook hook)
++{
++	if (mod <= MOD_NOOP || mod >= MOD_END)
++		return -EINVAL;
++	recv_hooks[mod] = hook;
++
++	return 0;
++}
++
++static int __init freecess_init(void)
++{
++	struct netlink_kernel_cfg cfg = {
++		.input = freecess_recv,
++	};
++
++	/* Java writes and reads exactly this much after the netlink header */
++	BUILD_BUG_ON(sizeof(struct kfreecess_msg_data) != 140);
++
++	freecess_sock = netlink_kernel_create(&init_net, NETLINK_KFREECESS,
++					      &cfg);
++	if (!freecess_sock) {
++		pr_err("no netlink socket\n");
++		return -ENOMEM;
++	}
++
++	return 0;
++}
++module_init(freecess_init);
+diff --git a/drivers/staging/android/freecess_pkg.c b/drivers/staging/android/freecess_pkg.c
+new file mode 100644
+index 000000000..33b845d65
+--- /dev/null
++++ b/drivers/staging/android/freecess_pkg.c
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Freecess: network packets for frozen apps
++ *
++ * The framework gives the uids to watch. The first TCP packet that arrives
++ * for one of them is reported once, and the uid is forgotten until the
++ * framework adds it again.
++ *
++ * From the 4.19 kernel of the Galaxy A13, Samsung Technologies Co., Ltd.
++ */
++#define pr_fmt(fmt) "freecess: " fmt
++
++#include <linux/freecess.h>
++#include <linux/init.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/netfilter.h>
++#include <linux/netfilter_ipv4.h>
++#include <linux/netfilter_ipv6.h>
++#include <net/inet_sock.h>
++#include <net/ipv6.h>
++#include <net/net_namespace.h>
++#include <net/sock.h>
++
++#define MAX_REC_UID	64
++
++static atomic_t uid_rec[MAX_REC_UID];
++/* no uid is at or after this index: most packets look at nothing */
++static int uid_rec_end;
++
++static void freecess_add_uid(uid_t uid)
++{
++	int i, free = -1;
++
++	for (i = 0; i < MAX_REC_UID; i++) {
++		uid_t cur = atomic_read(&uid_rec[i]);
++
++		if (cur == uid)
++			return;
++		if (!cur && free < 0)
++			free = i;
++	}
++
++	if (free < 0) {
++		pr_warn_ratelimited("no room for uid %u\n", uid);
++		return;
++	}
++
++	atomic_set(&uid_rec[free], uid);
++	if (free >= uid_rec_end)
++		smp_store_release(&uid_rec_end, free + 1);
++}
++
++static bool freecess_take_uid(uid_t uid)
++{
++	int i, end = smp_load_acquire(&uid_rec_end);
++
++	for (i = 0; i < end; i++)
++		if (atomic_read(&uid_rec[i]) == uid)
++			return atomic_cmpxchg(&uid_rec[i], uid, 0) == uid;
++
++	return false;
++}
++
++/* The netlink core runs one of these at a time. */
++static void freecess_pkg_hook(void *data, unsigned int len)
++{
++	struct kfreecess_msg_data *payload = data;
++	int i;
++
++	switch (payload->pkg_info.cmd) {
++	case ADD_UID:
++		if (payload->pkg_info.uid)
++			freecess_add_uid(payload->pkg_info.uid);
++		break;
++	case DEL_UID:
++		freecess_take_uid(payload->pkg_info.uid);
++		break;
++	case CLEAR_ALL_UID:
++		for (i = 0; i < MAX_REC_UID; i++)
++			atomic_set(&uid_rec[i], 0);
++		smp_store_release(&uid_rec_end, 0);
++		break;
++	}
++}
++
++static void freecess_cfb_hook(void *data, unsigned int len)
++{
++	struct kfreecess_msg_data *payload = data;
++
++	binders_in_transcation(payload->target_uid);
++}
++
++static void freecess_check_skb(struct sk_buff *skb)
++{
++	struct sock *sk = skb_to_full_sk(skb);
++	uid_t uid;
++
++	if (!sk || !sk_fullsock(sk))
++		return;
++
++	uid = from_kuid(&init_user_ns, READ_ONCE(sk->sk_uid));
++	if (uid >= UID_MIN_VALUE && freecess_take_uid(uid))
++		pkg_report(uid);
++}
++
++static unsigned int freecess_ip4_in(void *priv, struct sk_buff *skb,
++				    const struct nf_hook_state *state)
++{
++	if (READ_ONCE(uid_rec_end) && ip_hdr(skb)->protocol == IPPROTO_TCP)
++		freecess_check_skb(skb);
++
++	return NF_ACCEPT;
++}
++
++static unsigned int freecess_ip6_in(void *priv, struct sk_buff *skb,
++				    const struct nf_hook_state *state)
++{
++	unsigned short frag_off = 0;
++	unsigned int thoff = 0;
++
++	if (READ_ONCE(uid_rec_end) &&
++	    ipv6_find_hdr(skb, &thoff, -1, &frag_off, NULL) == IPPROTO_TCP)
++		freecess_check_skb(skb);
++
++	return NF_ACCEPT;
++}
++
++static const struct nf_hook_ops freecess_nf_ops[] = {
++	{
++		.hook		= freecess_ip4_in,
++		.pf		= NFPROTO_IPV4,
++		.hooknum	= NF_INET_LOCAL_IN,
++		.priority	= NF_IP_PRI_SELINUX_LAST + 1,
++	},
++	{
++		.hook		= freecess_ip6_in,
++		.pf		= NFPROTO_IPV6,
++		.hooknum	= NF_INET_LOCAL_IN,
++		.priority	= NF_IP6_PRI_SELINUX_LAST + 1,
++	},
++};
++
++static int __init freecess_pkg_init(void)
++{
++	int ret;
++
++	register_kfreecess_hook(MOD_PKG, freecess_pkg_hook);
++	register_kfreecess_hook(MOD_CFB, freecess_cfb_hook);
++
++	/* Android runs every app in the first network namespace */
++	ret = nf_register_net_hooks(&init_net, freecess_nf_ops,
++				    ARRAY_SIZE(freecess_nf_ops));
++	if (ret)
++		pr_err("network hooks: %d\n", ret);
++
++	return ret;
++}
++late_initcall(freecess_pkg_init);
+diff --git a/include/linux/freecess.h b/include/linux/freecess.h
+new file mode 100644
+index 000000000..da9fb2218
+--- /dev/null
++++ b/include/linux/freecess.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Freecess: tells the framework of One UI when a frozen app is needed
++ *
++ * From the 4.19 kernel of the Galaxy A13.
++ * Copyright (c) Samsung Technologies Co., Ltd. 2001-2017. All rights reserved.
++ */
++#ifndef _LINUX_FREECESS_H
++#define _LINUX_FREECESS_H
++
++#include <linux/types.h>
++
++struct task_struct;
++
++#define KERNEL_ID_NETLINK	0x12341234
++#define UID_MIN_VALUE		10000
++
++/* kfreecess_msg_data.type */
++#define MSG_NOOP		0
++#define LOOPBACK_MSG		1
++#define MSG_TO_KERN		2
++#define MSG_TO_USER		3
++#define MSG_TYPE_END		4
++
++/* kfreecess_msg_data.mod */
++#define MOD_NOOP		0
++#define MOD_BINDER		1
++#define MOD_SIG			2
++#define MOD_PKG			3
++#define MOD_CFB			4
++#define MOD_END			5
++
++#define INTERFACETOKEN_BUFF_SIZE 100
++
++typedef enum {
++	ADD_UID,
++	DEL_UID,
++	CLEAR_ALL_UID,
++} pkg_cmd_t;
++
++typedef struct {
++	pkg_cmd_t cmd;
++	uid_t uid;
++} pkg_info_t;
++
++/*
++ * The version is in the upper 4 bits of a field that once was a pid. The
++ * framework takes 1 as "frozen with the freezer of cgroup v1", which is what
++ * thread_group_is_frozen() looks at.
++ */
++#define FREECESS_KERNEL_VERSION		1U
++#define FREECESS_PEER_VERSION(version)	(((version) & 0xF0000000) >> 28)
++#define FREECESS_PACK_VERSION(version)	((version) << 28)
++
++struct kfreecess_msg_data {
++	int type;
++	int mod;
++	int src_portid;
++	int dst_portid;
++	unsigned int version;
++	int target_uid;
++	int flag;		/* MOD_SIG: pid, MOD_BINDER: one way */
++	int code;
++	char rpcname[INTERFACETOKEN_BUFF_SIZE];
++	pkg_info_t pkg_info;	/* MOD_PKG; MOD_BINDER: pid in cmd */
++};
++
++typedef void (*freecess_hook)(void *data, unsigned int len);
++
++#ifdef CONFIG_SAMSUNG_FREECESS
++extern int freecess_fw_version;
++
++int thread_group_is_frozen(struct task_struct *task);
++int sig_report(struct task_struct *p, bool report_pid);
++int binder_report(struct task_struct *p, int code, const char *str, int flag);
++int pkg_report(int target_uid);
++int cfb_report(int target_uid, const char *reason);
++int register_kfreecess_hook(int mod, freecess_hook hook);
++void binders_in_transcation(int uid);
++#endif
++
++#endif /* _LINUX_FREECESS_H */
+diff --git a/include/uapi/linux/netlink.h b/include/uapi/linux/netlink.h
+index 9ad4c47de..75065d99b 100644
+--- a/include/uapi/linux/netlink.h
++++ b/include/uapi/linux/netlink.h
+@@ -30,6 +30,8 @@
+ #define NETLINK_CRYPTO		21	/* Crypto layer */
+ #define NETLINK_SMC		22	/* SMC monitoring */
+ 
++#define NETLINK_KFREECESS	31	/* Freecess (One UI) on MediaTek */
++
+ #define NETLINK_INET_DIAG	NETLINK_SOCK_DIAG
+ 
+ #define MAX_LINKS 32		
+diff --git a/kernel/cgroup/cgroup-v1.c b/kernel/cgroup/cgroup-v1.c
+index 26fd0118a..14588d092 100644
+--- a/kernel/cgroup/cgroup-v1.c
++++ b/kernel/cgroup/cgroup-v1.c
+@@ -997,6 +997,15 @@ static int parse_cgroupfs_options(char *data, struct cgroup_sb_opts *opts)
+ 			continue;
+ 		}
+ 
++		/*
++		 * One UI mounts the v1 freezer by the name that it has in the
++		 * kernels of Samsung since v2 has a freezer too. It still looks
++		 * for "freezer" in /proc/PID/cgroup.
++		 */
++		if (IS_ENABLED(CONFIG_SAMSUNG_FREECESS) &&
++		    !strcmp(token, "sfreezer"))
++			token = "freezer";
++
+ 		for_each_subsys(ss, i) {
+ 			if (strcmp(token, ss->legacy_name))
+ 				continue;
+diff --git a/kernel/signal.c b/kernel/signal.c
+index 408404ea6..fce57c3d5 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -32,6 +32,7 @@
+ #include <linux/signalfd.h>
+ #include <linux/ratelimit.h>
+ #include <linux/tracehook.h>
++#include <linux/freecess.h>
+ #include <linux/capability.h>
+ #include <linux/freezer.h>
+ #include <linux/pid_namespace.h>
+@@ -1268,6 +1269,16 @@ int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,
+ 	unsigned long flags;
+ 	int ret = -ESRCH;
+ 
++#ifdef CONFIG_SAMSUNG_FREECESS
++	/*
++	 * An app frozen by cgroup v1 cannot even die until it is thawed. SIGIO:
++	 * somebody waits for a lease that the app holds.
++	 */
++	if (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT ||
++	    sig == SIGQUIT || sig == SIGIO)
++		sig_report(p, sig != SIGIO);
++#endif
++
+ 	if (lock_task_sighand(p, &flags)) {
+ 		ret = send_signal(sig, info, p, type);
+ 		unlock_task_sighand(p, &flags);
+-- 
+2.43.0
+
