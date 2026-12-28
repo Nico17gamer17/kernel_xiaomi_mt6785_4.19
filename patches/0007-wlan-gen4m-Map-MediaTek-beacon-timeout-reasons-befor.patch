@@ -1,0 +1,75 @@
+From d8251dc6f914d8d5f94fb9349c3e42945844e9bc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 18:43:06 +0000
+Subject: [PATCH 07/15] wlan: gen4m: Map MediaTek beacon-timeout reasons before
+ cfg80211 (POX)
+
+Port of POX commit 6809e1c30 ("fix(wlan): stop leaking MediaTek
+beacon-timeout reason 10007 to cfg80211") to 4.19.
+
+The 4.19 gen4m driver already stores beacon timeouts in the MediaTek
+internal encoding (REASON_CODE_BEACON_TIMEOUT * 100 + firmware
+subreason) and no longer double-encodes them in the postponed path, so
+only two parts of the POX fix still apply:
+
+- gl_kal.c: map internal reasons (>= 10000) to
+  WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY (4) before calling
+  cfg80211_disconnected(), so Android stops logging "Invalid reason
+  code received" and wpa_supplicant sees a valid 802.11 code.
+- nic_cmd_event.c: treat recent TX as well as RX as proof of a live
+  link in the beacon-timeout filter policy, avoiding spurious
+  disconnects on upload-heavy links.
+---
+ .../connectivity/wlan/core/gen4m/nic/nic_cmd_event.c  |  5 ++++-
+ .../connectivity/wlan/core/gen4m/os/linux/gl_kal.c    | 11 +++++++++++
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/nic/nic_cmd_event.c b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/nic/nic_cmd_event.c
+index 41b36914a..24da367bd 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/nic/nic_cmd_event.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/nic/nic_cmd_event.c
+@@ -3992,8 +3992,11 @@ bool nicBeaconTimeoutFilterPolicy(IN struct ADAPTER *prAdapter,
+ 			bValid = true;
+ 		} else if (!CHECK_FOR_TIMEOUT(u4CurrentTime,
+ 			prRxCtrl->u4LastRxTime[ucBssIdx],
++			SEC_TO_SYSTIME(MSEC_TO_SEC(u4MonitorWindow))) ||
++			!CHECK_FOR_TIMEOUT(u4CurrentTime,
++			prTxCtrl->u4LastTxTime[ucBssIdx],
+ 			SEC_TO_SYSTIME(MSEC_TO_SEC(u4MonitorWindow)))) {
+-			/* Policy 1, if RX in the past duration (in ms) */
++			/* Policy 1, if RX or TX in the past duration (in ms) */
+ 			if (scanBeaconTimeoutFilterPolicyForAis(
+ 					prAdapter, ucBssIdx)) {
+ 				DBGLOG(NIC, INFO, "Driver find better TX AP");
+diff --git a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_kal.c
+index 7169b4047..27948c4a5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_kal.c
+@@ -1965,6 +1965,15 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
+ 			}
+ 			}
+ #endif
++			/* Map the MediaTek-internal reason (which may be
++			 * REASON_CODE_BEACON_TIMEOUT*100 + firmware subreason)
++			 * to a valid IEEE 802.11 reason code before reporting
++			 * it to cfg80211, otherwise Android rejects it with
++			 * "Invalid reason code received".
++			 */
++			if (u2DeauthReason >= REASON_CODE_BEACON_TIMEOUT * 100)
++				u2DeauthReason = 4; /* WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY */
++
+ 			/* CFG80211 Indication */
+ 			DBGLOG(INIT, INFO,
+ 			    "[wifi]Indicate disconnection: Reason=%d Locally[%d]\n",
+@@ -1995,6 +2004,8 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
+ 				if (prBssInfo)
+ 					u2DeauthReason =
+ 						prBssInfo->u2DeauthReason;
++				if (u2DeauthReason >= REASON_CODE_BEACON_TIMEOUT * 100)
++					u2DeauthReason = 4; /* WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY */
+ 				/* CFG80211 Indication */
+ 				cfg80211_disconnected(prDevHandler,
+ 						      u2DeauthReason, NULL, 0,
+-- 
+2.43.0
+

@@ -1,0 +1,224 @@
+From 60fd2972e5b281afbb365efdc4c6babe97c5fbea Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 18:43:23 +0000
+Subject: [PATCH 08/15] disp: mt6785: Recover the OVL path when a layer stops
+ completing (POX)
+
+Port of POX commit c80eeecd2 to 4.19 (context-only differences).
+
+The MT6785 OVL raises "Lx not complete until EOF" for a layer whose read
+did not finish before the end of the frame.  Brief starvation clears on the
+next frame, but when the OVL/M4U pipeline ends up wedged the status stays
+asserted and that layer keeps scanning out stale or partially updated data
+until the device is rebooted.  Turning "Disable HW overlays" on only masks
+it: GPU composition stops feeding the OVL multiple layers, at the cost of
+battery.
+
+Only the abnormal SOF interrupt, which is the same evidence of a dead
+pipeline, is escalated today, and its recovery is gated on
+ovl_need_mmsys_sw_reset() matching an exact register snapshot (state 0x100,
+SMI busy, LARB OSTD 0).  A wedged OVL frequently sits in a different state,
+so the recovery thread wakes up and silently does nothing.
+
+Count stalled frames per OVL with a slow decay (so an alternating
+stall/stall-free pattern accumulates too), bounded to a 4 s observation
+window so a stale sample from before a display power cycle cannot fire
+immediately, and hand the module to the existing display path recovery
+thread after 30 stalled frames (~0.5 s at 60 fps).  That thread stops the
+path, resets OVL0/OVL0_2L/PVRIC and restarts it from the last config, so the
+panel heals itself without a reboot.  Requests are rate limited to one per
+10 s so a configuration that keeps stalling cannot turn the panel into a
+flicker loop.
+---
+ .../mediatek/video/mt6785/dispsys/ddp_irq.c   | 69 +++++++++++++++++++
+ .../video/mt6785/videox/disp_recovery.c       | 44 ++++++++++++
+ .../video/mt6785/videox/disp_recovery.h       |  1 +
+ 3 files changed, 114 insertions(+)
+
+diff --git a/drivers/misc/mediatek/video/mt6785/dispsys/ddp_irq.c b/drivers/misc/mediatek/video/mt6785/dispsys/ddp_irq.c
+index 2f3329730..e003fc61c 100644
+--- a/drivers/misc/mediatek/video/mt6785/dispsys/ddp_irq.c
++++ b/drivers/misc/mediatek/video/mt6785/dispsys/ddp_irq.c
+@@ -14,6 +14,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/kthread.h>
+ #include <linux/timer.h>
++#include <linux/jiffies.h>
+ 
+ /* #include <mach/mt_irq.h> */
+ #include "ddp_reg.h"
+@@ -42,6 +43,27 @@ static unsigned int cnt_wdma_underflow[2];
+ static unsigned int cnt_postmask_abnormal;
+ static unsigned int cnt_postmask_underflow;
+ 
++/*
++ * Pox: OVL layer stall watchdog.
++ *
++ * OVL reports "Lx not complete until EOF" for a layer whose read did not
++ * finish before the end of the frame.  Short starvation clears itself on the
++ * next frame, but when the OVL/M4U pipeline is wedged the bit stays asserted
++ * and that layer keeps scanning out stale or partially updated data for as
++ * long as the display stays powered - the "screen glitches after long uptime,
++ * turning HW overlays off hides it" failure.  Count the stalled frames (with
++ * a slow decay so an alternating stall/stall-free pattern is caught too)
++ * inside a bounded observation window and hand the module to the display
++ * path recovery thread, which stops the path, resets OVL/PVRIC and restarts
++ * it with the last configuration.
++ */
++#define OVL_EOF_STALL_FRAMES	30	/* ~0.5 s at 60 fps */
++#define OVL_EOF_STALL_WINDOW_MS	4000	/* give up on stale observations */
++#define OVL_EOF_STALL_RETRY_MS	10000	/* min interval between requests */
++static unsigned long ovl_eof_stall_since[OVL_NUM];
++static unsigned int ovl_eof_stall_frames[OVL_NUM];
++static unsigned long ovl_eof_stall_last_req[OVL_NUM];
++
+ unsigned long long rdma_start_time[2] = { 0 };
+ unsigned long long rdma_end_time[2] = { 0 };
+ 
+@@ -289,6 +311,53 @@ irqreturn_t disp_irq_handler(int irq, void *dev_id)
+ 			DDP_PR_ERR("IRQ: %s-L3 not complete until EOF!\n",
+ 				   ddp_get_module_name(module));
+ 
++		/*
++		 * Pox: bits 5..8 are enabled as interrupts (OVL INTEN), so a
++		 * wedged layer asserts this on every frame.  Escalate to a real
++		 * path recovery only when the stalls are sustained - a dead
++		 * pipeline would otherwise keep the panel corrupted until the
++		 * next reboot.
++		 */
++		if (reg_val & 0x1e0) {
++			unsigned long now = jiffies;
++
++			if (!ovl_eof_stall_since[index] ||
++			    time_after(now, ovl_eof_stall_since[index] +
++				msecs_to_jiffies(OVL_EOF_STALL_WINDOW_MS))) {
++				ovl_eof_stall_since[index] = now;
++				ovl_eof_stall_frames[index] = 0;
++			}
++			if (ovl_eof_stall_frames[index] < OVL_EOF_STALL_FRAMES)
++				ovl_eof_stall_frames[index]++;
++
++			if (ovl_eof_stall_frames[index] >=
++			    OVL_EOF_STALL_FRAMES) {
++				ovl_eof_stall_since[index] = 0;
++				ovl_eof_stall_frames[index] = 0;
++				if ((module == DISP_MODULE_OVL0 ||
++				     module == DISP_MODULE_OVL0_2L) &&
++				    (!ovl_eof_stall_last_req[index] ||
++				     time_after(now,
++						ovl_eof_stall_last_req[index] +
++						msecs_to_jiffies(
++						OVL_EOF_STALL_RETRY_MS)))) {
++					ovl_eof_stall_last_req[index] = now;
++					DDP_PR_ERR(
++						"IRQ: %s layer stalled, recovering display path\n",
++						ddp_get_module_name(module));
++					primary_display_set_recovery_module_stall(
++						module);
++					dpmgr_module_notify(DISP_MODULE_RDMA0,
++					    DISP_PATH_EVENT_DISP_RECOVERY);
++				}
++			}
++		} else if (ovl_eof_stall_frames[index]) {
++			/* slow decay so alternating stalls still accumulate */
++			ovl_eof_stall_frames[index]--;
++			if (!ovl_eof_stall_frames[index])
++				ovl_eof_stall_since[index] = 0;
++		}
++
+ 		if (reg_val & (1 << 13)) {
+ 			DDP_PR_ERR("IRQ: %s abnormal SOF!\n",
+ 				   ddp_get_module_name(module));
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/disp_recovery.c b/drivers/misc/mediatek/video/mt6785/videox/disp_recovery.c
+index 3779f1cf8..4d2bd5af2 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/disp_recovery.c
++++ b/drivers/misc/mediatek/video/mt6785/videox/disp_recovery.c
+@@ -4,6 +4,7 @@
+ */
+ 
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
+ #include <linux/sched.h>
+ #include <linux/sched/clock.h>
+ #include <linux/sched/types.h>
+@@ -108,6 +109,19 @@ static unsigned int extd_esd_check_enable;
+ atomic_t enable_ovl0_recovery = ATOMIC_INIT(0);
+ atomic_t enable_ovl0_2l_recovery = ATOMIC_INIT(0);
+ 
++/*
++ * Pox: an OVL layer stall is proof of a malfunction on its own, so it does
++ * not have to match the exact register snapshot that ovl_need_mmsys_sw_reset()
++ * expects (a wedged pipeline is frequently in a different state, which is why
++ * the abnormal SOF path silently did nothing in that case).  Throttle the
++ * recovery so a config that keeps stalling cannot turn the panel into a
++ * flicker loop.
++ */
++#define OVL_STALL_RECOVERY_MIN_MS	10000
++static atomic_t enable_ovl0_stall_recovery = ATOMIC_INIT(0);
++static atomic_t enable_ovl0_2l_stall_recovery = ATOMIC_INIT(0);
++static unsigned long last_stall_recovery;
++
+ unsigned int get_esd_check_mode(void)
+ {
+ 	return esd_check_mode;
+@@ -1490,8 +1504,24 @@ void primary_display_set_recovery_module(enum DISP_MODULE_ENUM module)
+ 	}
+ }
+ 
++void primary_display_set_recovery_module_stall(enum DISP_MODULE_ENUM module)
++{
++	switch (module) {
++	case DISP_MODULE_OVL0:
++		atomic_set(&enable_ovl0_stall_recovery, 1);
++		break;
++	case DISP_MODULE_OVL0_2L:
++		atomic_set(&enable_ovl0_2l_stall_recovery, 1);
++		break;
++	default:
++		break;
++	}
++}
++
+ static int primary_display_recovery_kthread(void *data)
+ {
++	int stall;
++
+ 	dpmgr_enable_event(primary_get_dpmgr_handle(),
+ 		DISP_PATH_EVENT_DISP_RECOVERY);
+ 	while (1) {
+@@ -1516,6 +1546,20 @@ static int primary_display_recovery_kthread(void *data)
+ 			primary_display_ovl_recovery();
+ 		}
+ 
++		stall = atomic_xchg(&enable_ovl0_stall_recovery, 0);
++		stall |= atomic_xchg(&enable_ovl0_2l_stall_recovery, 0);
++		if (stall) {
++			if (last_stall_recovery &&
++			    !time_after(jiffies, last_stall_recovery +
++				msecs_to_jiffies(OVL_STALL_RECOVERY_MIN_MS))) {
++				DISP_PR_ERR("OVL layer stall, recovery throttled\n");
++			} else {
++				last_stall_recovery = jiffies;
++				DISP_PR_ERR("OVL layer stall, do recovery\n");
++				primary_display_ovl_recovery();
++			}
++		}
++
+ 		if (kthread_should_stop())
+ 			break;
+ 	}
+diff --git a/drivers/misc/mediatek/video/mt6785/videox/disp_recovery.h b/drivers/misc/mediatek/video/mt6785/videox/disp_recovery.h
+index 176a29bb2..153e85c8d 100644
+--- a/drivers/misc/mediatek/video/mt6785/videox/disp_recovery.h
++++ b/drivers/misc/mediatek/video/mt6785/videox/disp_recovery.h
+@@ -28,6 +28,7 @@ int do_lcm_vdo_lp_write(struct dsi_cmd_desc *write_table,
+ 
+ int primary_display_ovl_recovery(void);
+ void primary_display_set_recovery_module(enum DISP_MODULE_ENUM module);
++void primary_display_set_recovery_module_stall(enum DISP_MODULE_ENUM module);
+ #ifdef CONFIG_ADB_WRITE_PARAM_FEATURE
+ int do_lcm_vdo_lp_read_without_lock(struct dsi_cmd_desc *cmd_tab,
+ 			unsigned int count);
+-- 
+2.43.0
+
